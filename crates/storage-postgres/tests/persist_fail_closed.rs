@@ -5,18 +5,14 @@
 
 mod common;
 
-use common::{fake_id, require_database_url, SchemaGuard};
-use sqlx::postgres::PgConnection;
+use common::{SchemaGuard, fake_id, require_database_url};
 use sqlx::Connection;
+use sqlx::postgres::PgConnection;
 
 /// Production adapter entry point (unimplemented in Wave 0).
 ///
 /// Returns `Ok(())` only when a kernel write was durably committed.
-async fn adapter_persist_write(
-    _url: &str,
-    _schema: &str,
-    _payload: &str,
-) -> Result<(), String> {
+async fn adapter_persist_write(_url: &str, _schema: &str, _payload: &str) -> Result<(), String> {
     Err("Wave 0: storage-postgres persist adapter is not implemented".into())
 }
 
@@ -29,9 +25,9 @@ async fn fail_closed_after_postgres_reject(
 ) -> Result<(), String> {
     inject_check_reject(url, schema, id).await?;
     match adapter_persist_write(url, schema, id).await {
-        Ok(()) => Err(
-            "API-02 violation: adapter reported success after Postgres CHECK reject".into(),
-        ),
+        Ok(()) => {
+            Err("API-02 violation: adapter reported success after Postgres CHECK reject".into())
+        }
         Err(e) if e.contains("not implemented") => {
             Err(format!("Wave 0 RED: fail-closed adapter missing: {e}"))
         }
@@ -63,10 +59,11 @@ async fn inject_check_reject(url: &str, schema: &str, id: &str) -> Result<(), St
     let mut conn = PgConnection::connect(url)
         .await
         .map_err(|e| format!("connect: {e}"))?;
-    let sql = format!(
-        "INSERT INTO \"{schema}\".wave0_persist (id, amount) VALUES ('{id}', 0)"
-    );
-    match sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut conn).await {
+    let sql = format!("INSERT INTO \"{schema}\".wave0_persist (id, amount) VALUES ('{id}', 0)");
+    match sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut conn)
+        .await
+    {
         Ok(_) => Err("CHECK reject was expected but INSERT succeeded".into()),
         Err(_) => Ok(()),
     }
@@ -83,9 +80,7 @@ async fn injected_postgres_check_reject_fails_the_kernel_write() {
     let id = fake_id();
     fail_closed_after_postgres_reject(schema.url(), schema.name(), &id)
         .await
-        .expect(
-            "failed persist must fail the request (API-02); must not report success from RAM",
-        );
+        .expect("failed persist must fail the request (API-02); must not report success from RAM");
 }
 
 #[tokio::test]

@@ -5,9 +5,9 @@
 
 mod common;
 
-use common::{fake_id, require_database_url, SchemaGuard};
-use sqlx::postgres::PgConnection;
+use common::{SchemaGuard, fake_id, require_database_url};
 use sqlx::Connection;
+use sqlx::postgres::PgConnection;
 use std::sync::{Arc, Mutex};
 
 /// Captured application log lines (not the audit trail).
@@ -53,7 +53,10 @@ async fn try_update_audit_row(url: &str, schema: &str) -> Result<(), String> {
         .await
         .map_err(|e| format!("connect: {e}"))?;
     let sql = format!("UPDATE \"{schema}\".audit_events SET payload = '{{}}' WHERE false");
-    match sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut conn).await {
+    match sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut conn)
+        .await
+    {
         Ok(_) => Ok(()),
         Err(e) => Err(format!("UPDATE audit_events: {e}")),
     }
@@ -64,7 +67,10 @@ async fn try_delete_audit_row(url: &str, schema: &str) -> Result<(), String> {
         .await
         .map_err(|e| format!("connect: {e}"))?;
     let sql = format!("DELETE FROM \"{schema}\".audit_events WHERE false");
-    match sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut conn).await {
+    match sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut conn)
+        .await
+    {
         Ok(_) => Ok(()),
         Err(e) => Err(format!("DELETE audit_events: {e}")),
     }
@@ -99,7 +105,9 @@ async fn update_and_delete_of_audit_rows_are_not_the_success_path() {
     // Need a real append-only audit row first; Wave 0 persist is unimplemented (stays RED).
     mutating_persist_with_audit(schema.url(), schema.name(), &fake_id(), &logs)
         .await
-        .expect("mutating persist must create an append-only audit row before UPDATE/DELETE checks");
+        .expect(
+            "mutating persist must create an append-only audit row before UPDATE/DELETE checks",
+        );
 
     // Success path is append-only insert. UPDATE/DELETE must not be how audit is "completed".
     let update = try_update_audit_row(&url, schema.name()).await;

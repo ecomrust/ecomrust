@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{require_database_url, SchemaGuard};
+use common::{SchemaGuard, require_database_url};
 use serde_json::Value;
 
 /// Placeholder until kernel-api exposes GET /health.
@@ -24,9 +24,7 @@ async fn get_health_store_unreachable() -> Result<(u16, Value), String> {
 }
 
 fn assert_public_health_shape(body: &Value) {
-    let obj = body
-        .as_object()
-        .expect("health body must be a JSON object");
+    let obj = body.as_object().expect("health body must be a JSON object");
     assert_eq!(
         obj.len(),
         2,

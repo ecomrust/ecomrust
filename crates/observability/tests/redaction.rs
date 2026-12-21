@@ -10,8 +10,8 @@ use common::require_database_url;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tracing::subscriber::with_default;
-use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::Registry;
+use tracing_subscriber::layer::SubscriberExt;
 
 const FORBIDDEN: &[&str] = &[
     "DATABASE_URL",
@@ -64,7 +64,8 @@ impl tracing::field::Visit for MessageVisitor {
         if field.name() == "message" {
             self.message = format!("{value:?}");
         } else {
-            self.message.push_str(&format!(" {}={:?}", field.name(), value));
+            self.message
+                .push_str(&format!(" {}={:?}", field.name(), value));
         }
     }
 
@@ -72,7 +73,8 @@ impl tracing::field::Visit for MessageVisitor {
         if field.name() == "message" {
             self.message = value.to_string();
         } else {
-            self.message.push_str(&format!(" {}={}", field.name(), value));
+            self.message
+                .push_str(&format!(" {}={}", field.name(), value));
         }
     }
 }
@@ -81,7 +83,10 @@ fn scan_for_secrets(text: &str) -> Vec<&'static str> {
     FORBIDDEN
         .iter()
         .copied()
-        .filter(|needle| text.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()))
+        .filter(|needle| {
+            text.to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase())
+        })
         .collect()
 }
 

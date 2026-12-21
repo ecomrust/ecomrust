@@ -5,16 +5,12 @@
 
 mod common;
 
-use common::{fake_id, require_database_url, SchemaGuard};
-use sqlx::postgres::PgConnection;
+use common::{SchemaGuard, fake_id, require_database_url};
 use sqlx::Connection;
+use sqlx::postgres::PgConnection;
 
 /// Placeholder kernel persist until production wiring exists.
-async fn persist_kernel_metadata(
-    _url: &str,
-    _schema: &str,
-    _key: &str,
-) -> Result<(), String> {
+async fn persist_kernel_metadata(_url: &str, _schema: &str, _key: &str) -> Result<(), String> {
     Err("Wave 0: kernel persist path is not implemented".into())
 }
 
