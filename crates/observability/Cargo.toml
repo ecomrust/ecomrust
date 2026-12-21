@@ -1,0 +1,13 @@
+[package]
+name = "observability"
+description = "Tracing helpers and structured logging facade for ecomrust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tracing.workspace = true
+
+[lints]
+workspace = true

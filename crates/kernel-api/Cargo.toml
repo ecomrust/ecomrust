@@ -1,0 +1,31 @@
+[package]
+name = "kernel-api"
+description = "HTTP API composition root for the ecomrust kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "kernel-api"
+path = "src/main.rs"
+
+[dependencies]
+kernel.workspace = true
+storage-postgres.workspace = true
+observability.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+http.workspace = true
+hyper.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+
+[lints]
+workspace = true

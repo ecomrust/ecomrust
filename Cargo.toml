@@ -1,0 +1,75 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/kernel",
+    "crates/kernel-api",
+    "crates/storage-contract",
+    "crates/storage-postgres",
+    "crates/observability",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.98"
+
+[workspace.dependencies]
+# Internal path crates
+kernel = { path = "crates/kernel" }
+storage-contract = { path = "crates/storage-contract" }
+storage-postgres = { path = "crates/storage-postgres" }
+observability = { path = "crates/observability" }
+
+# Exact Phase 1 pins (01-02-PLAN artifacts / STACK.md)
+tokio = { version = "=1.55.0", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "sync",
+    "time",
+    "signal",
+] }
+axum = { version = "=0.8.9" }
+sqlx = { version = "=0.9.1", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls-ring",
+    "postgres",
+    "migrate",
+    "macros",
+    "uuid",
+    "time",
+    "json",
+] }
+tracing = { version = "=0.1.45" }
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter", "json"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157" }
+thiserror = { version = "=2.0.21" }
+anyhow = { version = "=1.0.105" }
+uuid = { version = "=1.29.3", features = ["v7", "serde"] }
+time = { version = "=0.3.55", features = ["serde", "formatting", "parsing"] }
+tower = { version = "=0.5.3" }
+tower-http = { version = "=0.7.1", features = [
+    "trace",
+    "timeout",
+    "limit",
+    "cors",
+    "request-id",
+    "compression-gzip",
+] }
+http = { version = "=1.6.0" }
+hyper = { version = "=1.13.1" }
+secrecy = { version = "=0.10.3" }
+zeroize = { version = "=1.9.2" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }

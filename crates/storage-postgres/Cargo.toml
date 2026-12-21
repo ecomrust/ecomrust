@@ -1,0 +1,18 @@
+[package]
+name = "storage-postgres"
+description = "Postgres implementation of storage-contract ports via SQLx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+storage-contract.workspace = true
+sqlx.workspace = true
+tracing.workspace = true
+secrecy.workspace = true
+zeroize.workspace = true
+
+
+[lints]
+workspace = true
