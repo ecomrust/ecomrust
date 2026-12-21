@@ -1,0 +1,11 @@
+# Build artifacts
+target/
+
+# Secrets and local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+secrets/
