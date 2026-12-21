@@ -6,6 +6,7 @@ members = [
     "crates/storage-contract",
     "crates/storage-postgres",
     "crates/observability",
+    "crates/auth-email",
 ]
 
 [workspace.package]
@@ -20,6 +21,7 @@ kernel = { path = "crates/kernel" }
 storage-contract = { path = "crates/storage-contract" }
 storage-postgres = { path = "crates/storage-postgres" }
 observability = { path = "crates/observability" }
+auth-email = { path = "crates/auth-email" }
 
 # Exact Phase 1 pins (01-02-PLAN artifacts / STACK.md)
 tokio = { version = "=1.55.0", features = [
@@ -63,6 +65,9 @@ http = { version = "=1.6.0" }
 hyper = { version = "=1.13.1" }
 secrecy = { version = "=0.10.3" }
 zeroize = { version = "=1.9.2" }
+argon2 = { version = "=0.6.0", features = ["alloc", "password-hash", "getrandom"] }
+password-hash = { version = "=0.6.1" }
+sha2 = { version = "=0.11.3" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
