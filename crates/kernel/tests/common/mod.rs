@@ -2,10 +2,11 @@
 
 #![allow(dead_code)]
 
-use sqlx::Connection;
-use sqlx::postgres::PgConnection;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use storage_postgres::sqlx;
+use storage_postgres::sqlx::Connection;
+use storage_postgres::sqlx::postgres::PgConnection;
 
 #[derive(Debug, Clone)]
 pub struct NotRun {

@@ -15,7 +15,8 @@ uuid.workspace = true
 time.workspace = true
 
 [dev-dependencies]
-sqlx.workspace = true
+# Integration tests use the Postgres adapter; kernel itself has no DB driver dep.
+storage-postgres.workspace = true
 tokio.workspace = true
 
 [lints]

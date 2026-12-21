@@ -11,8 +11,8 @@ mod pool;
 mod tx;
 
 use secrecy::{ExposeSecret, SecretString};
-use sqlx::postgres::PgPool;
 use sqlx::Connection;
+use sqlx::postgres::PgPool;
 use storage_contract::{PersistError, StoragePort};
 use tracing::info;
 use zeroize as _;
@@ -20,6 +20,13 @@ use zeroize as _;
 pub use error_map::map_sqlx;
 pub use pool::{connect, connect_with_search_path};
 pub use tx::PgTx;
+
+/// Re-export SQLx for sibling-crate integration tests that share this adapter.
+///
+/// Domain crates must not list `sqlx` in their own Cargo.toml; they depend on
+/// this adapter and import queries through this path when needed in tests.
+#[doc(hidden)]
+pub use sqlx;
 
 use crate::pool::validate_schema_name;
 
@@ -38,9 +45,8 @@ impl PgStore {
 
     /// Connects using `DATABASE_URL`. Missing or empty URL fails closed.
     pub async fn from_env() -> Result<Self, PersistError> {
-        let raw = std::env::var("DATABASE_URL").map_err(|_| {
-            PersistError::other(std::io::Error::other("DATABASE_URL is unset"))
-        })?;
+        let raw = std::env::var("DATABASE_URL")
+            .map_err(|_| PersistError::other(std::io::Error::other("DATABASE_URL is unset")))?;
         let secret = SecretString::from(raw);
         Self::connect(secret.expose_secret()).await
     }
@@ -63,7 +69,7 @@ impl PgStore {
         sqlx::migrate!("../../migrations")
             .run(&self.pool)
             .await
-            .map_err(|e| PersistError::other(e))?;
+            .map_err(PersistError::other)?;
         info!("storage-postgres migrations applied");
         Ok(())
     }

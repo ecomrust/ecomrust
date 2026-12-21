@@ -10,7 +10,7 @@ use common::{SchemaGuard, fake_id, require_database_url};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
 use storage_contract::{PersistError, StoragePort, StorageTx};
-use storage_postgres::{map_sqlx, PgStore};
+use storage_postgres::{PgStore, map_sqlx};
 
 /// Adapter entry: attempt a CHECK-violating insert through the PgStore pool.
 ///
@@ -39,9 +39,7 @@ async fn row_exists(url: &str, schema: &str, id: &str) -> Result<bool, String> {
         .await
         .map_err(|e| format!("connect: {e}"))?;
     // SAFETY: schema from SchemaGuard; id is fake_* alphanumeric/underscore.
-    let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM \"{schema}\".wave0_persist WHERE id = '{id}')"
-    );
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM \"{schema}\".wave0_persist WHERE id = '{id}')");
     let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .fetch_one(&mut conn)
         .await

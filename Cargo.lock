@@ -781,8 +781,8 @@ name = "kernel"
 version = "0.1.0"
 dependencies = [
  "serde",
- "sqlx",
  "storage-contract",
+ "storage-postgres",
  "thiserror",
  "time",
  "tokio",

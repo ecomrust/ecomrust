@@ -40,13 +40,12 @@ impl StorageTx for PgTx {
 
     async fn get_metadata(&mut self, key: &str) -> Result<Option<Vec<u8>>, PersistError> {
         let tx = self.tx_mut()?;
-        let row: Option<(Vec<u8>,)> = sqlx::query_as(
-            "SELECT value FROM kernel_metadata WHERE key = $1",
-        )
-        .bind(key)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(map_sqlx)?;
+        let row: Option<(Vec<u8>,)> =
+            sqlx::query_as("SELECT value FROM kernel_metadata WHERE key = $1")
+                .bind(key)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(map_sqlx)?;
         Ok(row.map(|(v,)| v))
     }
 

@@ -26,10 +26,7 @@ pub async fn connect(url: &str) -> Result<PgPool, PersistError> {
 ///
 /// `schema` must already be a sanitized identifier (`[a-z0-9_]+`). Used by tests
 /// for `p1_` schema isolation.
-pub async fn connect_with_search_path(
-    url: &str,
-    schema: &str,
-) -> Result<PgPool, PersistError> {
+pub async fn connect_with_search_path(url: &str, schema: &str) -> Result<PgPool, PersistError> {
     validate_schema_name(schema)?;
     if url.trim().is_empty() {
         return Err(PersistError::other(std::io::Error::other(
