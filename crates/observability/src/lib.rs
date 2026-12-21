@@ -12,6 +12,4 @@
 
 mod redact;
 
-pub use redact::{
-    emit_info, is_sensitive_field_name, Redacted, SENSITIVE_FIELD_NAMES,
-};
+pub use redact::{Redacted, SENSITIVE_FIELD_NAMES, emit_info, is_sensitive_field_name};

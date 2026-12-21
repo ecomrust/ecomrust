@@ -10,7 +10,7 @@
 mod common;
 
 use common::require_database_url;
-use observability::{emit_info, is_sensitive_field_name, Redacted};
+use observability::{Redacted, emit_info, is_sensitive_field_name};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tracing::subscriber::with_default;
