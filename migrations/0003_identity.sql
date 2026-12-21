@@ -1,0 +1,2 @@
+-- Identity tables arrive with the identity port.
+-- This file reserves the migration name. It inserts nothing.
