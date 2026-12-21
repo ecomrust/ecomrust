@@ -1,12 +1,97 @@
 //! Postgres adapter implementing `storage-contract` ports with SQLx.
 //!
 //! This is the only workspace crate that depends on SQLx. Connection
-//! configuration and migrations are owned here.
+//! configuration and migrations are owned here. `DATABASE_URL` is read from the
+//! environment and never written into error Display text or structured logs.
 
 #![forbid(unsafe_code)]
 
-use secrecy as _;
-use sqlx as _;
-use storage_contract as _;
-use tracing as _;
+mod error_map;
+mod pool;
+mod tx;
+
+use secrecy::{ExposeSecret, SecretString};
+use sqlx::postgres::PgPool;
+use sqlx::Connection;
+use storage_contract::{PersistError, StoragePort};
+use tracing::info;
 use zeroize as _;
+
+pub use pool::{connect, connect_with_search_path};
+pub use tx::PgTx;
+
+use crate::error_map::map_sqlx;
+use crate::pool::validate_schema_name;
+
+/// Postgres-backed store implementing [`StoragePort`].
+#[derive(Clone, Debug)]
+pub struct PgStore {
+    pool: PgPool,
+}
+
+impl PgStore {
+    /// Connects using an explicit Postgres URL.
+    pub async fn connect(url: &str) -> Result<Self, PersistError> {
+        let pool = pool::connect(url).await?;
+        Ok(Self { pool })
+    }
+
+    /// Connects using `DATABASE_URL`. Missing or empty URL fails closed.
+    pub async fn from_env() -> Result<Self, PersistError> {
+        let raw = std::env::var("DATABASE_URL").map_err(|_| {
+            PersistError::other(std::io::Error::other("DATABASE_URL is unset"))
+        })?;
+        let secret = SecretString::from(raw);
+        Self::connect(secret.expose_secret()).await
+    }
+
+    /// Connects and sets `search_path` to `schema` for every pooled connection.
+    ///
+    /// Creates the schema if it does not exist. Used by tests for `p1_` isolation.
+    pub async fn connect_with_schema(url: &str, schema: &str) -> Result<Self, PersistError> {
+        validate_schema_name(schema)?;
+        ensure_schema(url, schema).await?;
+        let pool = pool::connect_with_search_path(url, schema).await?;
+        Ok(Self { pool })
+    }
+
+    /// Applies workspace-root migrations (`../../migrations` from this crate).
+    ///
+    /// Path is explicit per RESEARCH A9 — member-relative `./migrations` would
+    /// miss the child-repo root migrations directory.
+    pub async fn migrate(&self) -> Result<(), PersistError> {
+        sqlx::migrate!("../../migrations")
+            .run(&self.pool)
+            .await
+            .map_err(|e| PersistError::other(e))?;
+        info!("storage-postgres migrations applied");
+        Ok(())
+    }
+
+    /// Shared pool handle for health checks (`SELECT 1`) in later plans.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
+impl StoragePort for PgStore {
+    type Tx = PgTx;
+
+    async fn begin(&self) -> Result<Self::Tx, PersistError> {
+        let tx = self.pool.begin().await.map_err(map_sqlx)?;
+        Ok(PgTx::new(tx))
+    }
+}
+
+async fn ensure_schema(url: &str, schema: &str) -> Result<(), PersistError> {
+    let mut conn = sqlx::postgres::PgConnection::connect(url)
+        .await
+        .map_err(map_sqlx)?;
+    // SAFETY: schema validated to `[a-z0-9_]+` by validate_schema_name.
+    let sql = format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\"");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut conn)
+        .await
+        .map_err(map_sqlx)?;
+    Ok(())
+}

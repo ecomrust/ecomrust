@@ -1,56 +1,60 @@
-//! Wave 0 / contract conformance — begin/commit/rollback and write errors.
+//! Contract conformance against the live Postgres adapter.
 //!
-//! Compiles against [`StoragePort`] and [`PersistError`]. Full GREEN against
-//! Postgres waits for the `storage-postgres` adapter. The stand-in below fails
-//! closed; it is not a production success path backed by process RAM.
+//! Requires `DATABASE_URL` pointing at `ecomrust-postgres`. Missing URL is not-run
+//! (panic). Each test uses an isolated `p1_` schema.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use storage_contract::{AuditEvent, PersistError, StoragePort, StorageTx};
+use storage_postgres::PgStore;
 
-/// Stand-in transaction: every mutating call returns [`PersistError`].
-struct UnimplementedTx;
+static FAKE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-impl StorageTx for UnimplementedTx {
-    async fn commit(self) -> Result<(), PersistError> {
-        Err(PersistError::TransactionClosed)
-    }
-
-    async fn rollback(self) -> Result<(), PersistError> {
-        Err(PersistError::TransactionClosed)
-    }
-
-    async fn get_metadata(&mut self, _key: &str) -> Result<Option<Vec<u8>>, PersistError> {
-        Err(PersistError::NotFound)
-    }
-
-    async fn put_metadata(&mut self, _key: &str, _value: &[u8]) -> Result<(), PersistError> {
-        Err(PersistError::other(std::io::Error::other(
-            "Wave 0: StorageTx::put_metadata is not implemented",
-        )))
-    }
-
-    async fn insert_audit(&mut self, _event: &AuditEvent<'_>) -> Result<(), PersistError> {
-        Err(PersistError::other(std::io::Error::other(
-            "Wave 0: StorageTx::insert_audit is not implemented",
-        )))
+fn require_database_url() -> String {
+    match std::env::var("DATABASE_URL") {
+        Ok(url) if !url.trim().is_empty() => url,
+        Ok(_) => panic!("not run: DATABASE_URL is empty"),
+        Err(_) => panic!("not run: DATABASE_URL is unset"),
     }
 }
 
-/// Wave 0 stand-in store: begin fails because the real adapter is unimplemented.
-struct UnimplementedStore;
+fn fake_id() -> String {
+    let n = FAKE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("fake_{n}_{nanos}")
+}
 
-impl StoragePort for UnimplementedStore {
-    type Tx = UnimplementedTx;
+fn schema_name_for(fake: &str) -> String {
+    let safe: String = fake
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("p1_{safe}")
+}
 
-    async fn begin(&self) -> Result<Self::Tx, PersistError> {
-        Err(PersistError::other(std::io::Error::other(
-            "Wave 0: StoragePort::begin is not implemented",
-        )))
-    }
+async fn open_store() -> PgStore {
+    let url = require_database_url();
+    let schema = schema_name_for(&fake_id());
+    let store = PgStore::connect_with_schema(&url, &schema)
+        .await
+        .expect("connect_with_schema");
+    store.migrate().await.expect("migrate into isolated schema");
+    store
 }
 
 #[tokio::test]
 async fn begin_returns_ok_for_a_real_unit_of_work() {
-    let store = UnimplementedStore;
+    let store = open_store().await;
     store
         .begin()
         .await
@@ -59,7 +63,7 @@ async fn begin_returns_ok_for_a_real_unit_of_work() {
 
 #[tokio::test]
 async fn commit_returns_ok_after_begin() {
-    let store = UnimplementedStore;
+    let store = open_store().await;
     let tx = store.begin().await.expect("begin");
     tx.commit()
         .await
@@ -68,18 +72,30 @@ async fn commit_returns_ok_after_begin() {
 
 #[tokio::test]
 async fn rollback_returns_ok_and_discards_uncommitted_writes() {
-    let store = UnimplementedStore;
+    let store = open_store().await;
     let mut tx = store.begin().await.expect("begin");
-    let _ = tx.put_metadata("fake_key", b"fake_value").await;
+    let key = fake_id();
+    tx.put_metadata(&key, b"uncommitted")
+        .await
+        .expect("put_metadata inside open tx");
     tx.rollback()
         .await
         .expect("StorageTx::rollback must succeed and discard uncommitted writes");
+
+    let mut verify = store.begin().await.expect("begin after rollback");
+    let got = verify
+        .get_metadata(&key)
+        .await
+        .expect("get_metadata after rollback");
+    assert!(
+        got.is_none(),
+        "rolled-back metadata must not be visible after rollback"
+    );
+    verify.commit().await.expect("commit verify tx");
 }
 
 #[tokio::test]
 async fn write_errors_are_returned_to_the_caller() {
-    // Stand-in begin fails before put; still assert PersistError surfaces to
-    // callers with a non-empty, secret-free Display (fail-closed contract).
     let err = PersistError::other(std::io::Error::other("injected write failure"));
     let msg = err.to_string();
     assert!(
@@ -90,4 +106,16 @@ async fn write_errors_are_returned_to_the_caller() {
         !msg.contains("password") && !msg.contains("postgres://"),
         "PersistError Display must not leak credentials"
     );
+
+    let store = open_store().await;
+    let mut tx = store.begin().await.expect("begin");
+    tx.insert_audit(&AuditEvent {
+        actor: "system",
+        action: "conformance.probe",
+        subject: Some("probe"),
+        payload: Some(b"ok"),
+    })
+    .await
+    .expect("insert_audit");
+    tx.commit().await.expect("commit audit probe");
 }

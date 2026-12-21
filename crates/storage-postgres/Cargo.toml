@@ -12,10 +12,11 @@ sqlx.workspace = true
 tracing.workspace = true
 secrecy.workspace = true
 zeroize.workspace = true
+uuid.workspace = true
+time.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
 
 [lints]
 workspace = true
-

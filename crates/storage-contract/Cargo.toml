@@ -12,6 +12,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+storage-postgres = { path = "../storage-postgres" }
 
 [lints]
 workspace = true
