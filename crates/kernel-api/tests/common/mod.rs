@@ -1,0 +1,139 @@
+//! Shared Wave 0 test helpers for kernel-api integration tests.
+//!
+//! Loads `DATABASE_URL` from the environment only. Missing URL is **not run**
+//! (never a silent pass). Isolates each test with a `p1_` schema prefix on the
+//! existing `ecomrust` database. Never invents a default password or URL.
+//! Does not start a second Postgres container or invent a second database.
+
+#![allow(dead_code)]
+
+use sqlx::postgres::PgConnection;
+use sqlx::Connection;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Sentinel when `DATABASE_URL` is unset — tests must fail closed as not run.
+#[derive(Debug, Clone)]
+pub struct NotRun {
+    reason: &'static str,
+}
+
+impl std::fmt::Display for NotRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not run: {}", self.reason)
+    }
+}
+
+impl std::error::Error for NotRun {}
+
+static FAKE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Read `DATABASE_URL` from the process environment.
+///
+/// Returns [`NotRun`] when unset or empty. Never invents a default URL or password.
+pub fn database_url() -> Result<String, NotRun> {
+    match std::env::var("DATABASE_URL") {
+        Ok(url) if !url.trim().is_empty() => Ok(url),
+        Ok(_) => Err(NotRun {
+            reason: "DATABASE_URL is empty — not run",
+        }),
+        Err(_) => Err(NotRun {
+            reason: "DATABASE_URL is unset — not run",
+        }),
+    }
+}
+
+/// Require `DATABASE_URL` or abort the test as not run (non-zero).
+pub fn require_database_url() -> String {
+    match database_url() {
+        Ok(url) => url,
+        Err(err) => {
+            eprintln!("{err}");
+            panic!("{err}");
+        }
+    }
+}
+
+/// Obviously fake unique id for schema / row keys (never production-shaped).
+pub fn fake_id() -> String {
+    let n = FAKE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("fake_{n}_{nanos}")
+}
+
+/// Validate and build a `p1_` schema name from a fake id (alphanumeric + underscore only).
+pub fn schema_name_for(fake: &str) -> String {
+    let safe: String = fake
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("p1_{safe}")
+}
+
+/// RAII schema isolation on the existing `ecomrust` database.
+///
+/// Creates `CREATE SCHEMA` on construct and `DROP SCHEMA … CASCADE` on drop.
+pub struct SchemaGuard {
+    schema: String,
+    url: String,
+}
+
+impl SchemaGuard {
+    /// Create an isolated schema for one test. Panics if `DATABASE_URL` is missing.
+    pub async fn create() -> Self {
+        let url = require_database_url();
+        let schema = schema_name_for(&fake_id());
+        let mut conn = PgConnection::connect(&url)
+            .await
+            .unwrap_or_else(|e| panic!("not run: cannot connect for schema setup: {e}"));
+        let sql = format!("CREATE SCHEMA \"{schema}\"");
+        // SAFETY: schema is built only from ascii alphanumeric + underscore via schema_name_for.
+        sqlx::raw_sql(&sql)
+            .execute(&mut conn)
+            .await
+            .unwrap_or_else(|e| panic!("CREATE SCHEMA {schema} failed: {e}"));
+        Self { schema, url }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.schema
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+impl Drop for SchemaGuard {
+    fn drop(&mut self) {
+        let url = self.url.clone();
+        let schema = self.schema.clone();
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            eprintln!("SchemaGuard: failed to build runtime to drop schema {schema}");
+            return;
+        };
+        rt.block_on(async move {
+            match PgConnection::connect(&url).await {
+                Ok(mut conn) => {
+                    let sql = format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE");
+                    if let Err(e) = sqlx::raw_sql(&sql).execute(&mut conn).await {
+                        eprintln!("SchemaGuard: DROP SCHEMA {schema} failed: {e}");
+                    }
+                }
+                Err(e) => eprintln!("SchemaGuard: reconnect for DROP SCHEMA failed: {e}"),
+            }
+        });
+    }
+}
