@@ -97,7 +97,7 @@ impl SchemaGuard {
             .unwrap_or_else(|e| panic!("not run: cannot connect for schema setup: {e}"));
         let sql = format!("CREATE SCHEMA \"{schema}\"");
         // SAFETY: schema is built only from ascii alphanumeric + underscore via schema_name_for.
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&mut conn)
             .await
             .unwrap_or_else(|e| panic!("CREATE SCHEMA {schema} failed: {e}"));
@@ -115,25 +115,35 @@ impl SchemaGuard {
 
 impl Drop for SchemaGuard {
     fn drop(&mut self) {
+        // Dedicated OS thread: Drop may run inside `#[tokio::test]`; nesting
+        // `Runtime::block_on` would panic and abort during test cleanup.
         let url = self.url.clone();
         let schema = self.schema.clone();
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            eprintln!("SchemaGuard: failed to build runtime to drop schema {schema}");
-            return;
-        };
-        rt.block_on(async move {
-            match PgConnection::connect(&url).await {
-                Ok(mut conn) => {
-                    let sql = format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE");
-                    if let Err(e) = sqlx::raw_sql(&sql).execute(&mut conn).await {
-                        eprintln!("SchemaGuard: DROP SCHEMA {schema} failed: {e}");
+        let join = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                eprintln!("SchemaGuard: failed to build runtime to drop schema {schema}");
+                return;
+            };
+            rt.block_on(async move {
+                match PgConnection::connect(&url).await {
+                    Ok(mut conn) => {
+                        let sql = format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE");
+                        if let Err(e) = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                            .execute(&mut conn)
+                            .await
+                        {
+                            eprintln!("SchemaGuard: DROP SCHEMA {schema} failed: {e}");
+                        }
                     }
+                    Err(e) => eprintln!("SchemaGuard: reconnect for DROP SCHEMA failed: {e}"),
                 }
-                Err(e) => eprintln!("SchemaGuard: reconnect for DROP SCHEMA failed: {e}"),
-            }
+            });
         });
+        if let Err(e) = join.join() {
+            eprintln!("SchemaGuard: drop thread panicked for schema cleanup: {e:?}");
+        }
     }
 }
