@@ -781,9 +781,11 @@ name = "kernel"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "sqlx",
  "storage-contract",
  "thiserror",
  "time",
+ "tokio",
  "tracing",
  "uuid",
 ]
@@ -800,6 +802,7 @@ dependencies = [
  "observability",
  "serde",
  "serde_json",
+ "sqlx",
  "storage-postgres",
  "tokio",
  "tower",
@@ -964,7 +967,9 @@ dependencies = [
 name = "observability"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1531,6 +1536,7 @@ dependencies = [
  "secrecy",
  "sqlx",
  "storage-contract",
+ "tokio",
  "tracing",
  "zeroize",
 ]
