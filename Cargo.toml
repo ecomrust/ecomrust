@@ -57,6 +57,7 @@ tower-http = { version = "=0.7.1", features = [
     "cors",
     "request-id",
     "compression-gzip",
+    "sensitive-headers",
 ] }
 http = { version = "=1.6.0" }
 hyper = { version = "=1.13.1" }

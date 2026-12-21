@@ -4,13 +4,18 @@
 //! (never a silent pass). Isolates each test with a `p1_` schema prefix on the
 //! existing `ecomrust` database. Never invents a default password or URL.
 //! Does not start a second Postgres container or invent a second database.
+//!
+//! SQLx is imported through `storage_postgres::sqlx` — this crate must not list
+//! `sqlx` in its own Cargo.toml.
 
 #![allow(dead_code)]
 
-use sqlx::Connection;
-use sqlx::postgres::PgConnection;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use storage_postgres::sqlx;
+use storage_postgres::sqlx::Connection;
+use storage_postgres::sqlx::postgres::PgConnection;
 
 /// Sentinel when `DATABASE_URL` is unset — tests must fail closed as not run.
 #[derive(Debug, Clone)]

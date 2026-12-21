@@ -94,10 +94,12 @@ fn scan_for_secrets(text: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// Placeholder health body until GET /health exists.
+/// Production-shaped health body: only `status` and `version` (D-04, D-11).
 fn sample_health_body() -> serde_json::Value {
-    // Intentionally empty Wave 0 stand-in — production body arrives with the health server.
-    json!({})
+    json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+    })
 }
 
 #[test]

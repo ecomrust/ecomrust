@@ -1,26 +1,58 @@
-//! Wave 0 RED — SELF-04 / D-04 public GET /health contract.
+//! SELF-04 / D-04 public GET /health contract against ecomrust-postgres.
 //!
-//! Stays red until a later plan implements the health handler.
-//! Store-unreachable uses an unused local port; `ecomrust-postgres` stays up on 5432.
+//! Store-unreachable uses unused local port 127.0.0.1:1; the shared container
+//! stays up on 5432.
 
 mod common;
 
+use axum::body::Body;
+use axum::http::Request;
 use common::{SchemaGuard, require_database_url};
+use kernel_api::{AppState, router};
 use serde_json::Value;
+use storage_postgres::PgStore;
+use storage_postgres::sqlx::postgres::PgPoolOptions;
+use tower::ServiceExt;
 
-/// Placeholder until kernel-api exposes GET /health.
-///
-/// Production must return `(status_code, json_body)` for the public health route.
-async fn get_health(_database_url: &str) -> Result<(u16, Value), String> {
-    Err("Wave 0: GET /health is not implemented".into())
+async fn get_health(database_url: &str) -> Result<(u16, Value), String> {
+    let store = PgStore::connect(database_url)
+        .await
+        .map_err(|e| format!("store connect: {e}"))?;
+    let app = router(AppState::new(store));
+    request_health(app).await
 }
 
-/// Same placeholder pointed at an unreachable store (unused local port 127.0.0.1:1).
-///
-/// Does not stop `ecomrust-postgres` on 5432. Stimulus: closed/unused localhost port.
+/// Stimulus: unused localhost port 127.0.0.1:1 — does not stop ecomrust-postgres.
 async fn get_health_store_unreachable() -> Result<(u16, Value), String> {
-    let _stimulus = "postgres://ecomrust_wave0@127.0.0.1:1/ecomrust";
-    Err("Wave 0: GET /health store-unreachable path is not implemented".into())
+    let unreachable = "postgres://ecomrust_wave0@127.0.0.1:1/ecomrust";
+    // Lazy pool: no TCP until SELECT 1, so the handler returns 503 without
+    // failing at AppState construction and without stopping the shared container.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(1))
+        .connect_lazy(unreachable)
+        .map_err(|e| format!("lazy pool: {e}"))?;
+    let app = router(AppState::new(PgStore::from_pool(pool)));
+    request_health(app).await
+}
+
+async fn request_health(app: axum::Router) -> Result<(u16, Value), String> {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .map_err(|e| format!("build request: {e}"))?,
+        )
+        .await
+        .map_err(|e| format!("oneshot: {e}"))?;
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .map_err(|e| format!("body: {e}"))?;
+    let body: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("json: {e}; raw={bytes:?}"))?;
+    Ok((status, body))
 }
 
 fn assert_public_health_shape(body: &Value) {

@@ -11,7 +11,6 @@ name = "kernel-api"
 path = "src/main.rs"
 
 [dependencies]
-kernel.workspace = true
 storage-postgres.workspace = true
 observability.workspace = true
 axum.workspace = true
@@ -27,7 +26,9 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-sqlx.workspace = true
+# Integration tests exercise persist + StoragePort fakes (D-06 / D-07).
+kernel.workspace = true
+storage-contract.workspace = true
 
 [lints]
 workspace = true
