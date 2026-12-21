@@ -18,10 +18,7 @@ async fn persist_kernel_metadata(url: &str, schema: &str, key: &str) -> Result<(
     let store = PgStore::connect_with_schema(url, schema)
         .await
         .map_err(|e| format!("connect_with_schema: {e}"))?;
-    store
-        .migrate()
-        .await
-        .map_err(|e| format!("migrate: {e}"))?;
+    store.migrate().await.map_err(|e| format!("migrate: {e}"))?;
     persist_metadata(&store, key, b"durable-value", "wave0-test")
         .await
         .map_err(|e| format!("persist_metadata: {e}"))?;
@@ -65,9 +62,7 @@ async fn read_kernel_metadata_from_postgres(
         .await
         .map_err(|e| format!("get_metadata: {e}"))?
         .is_some();
-    tx.rollback()
-        .await
-        .map_err(|e| format!("rollback: {e}"))?;
+    tx.rollback().await.map_err(|e| format!("rollback: {e}"))?;
     drop(store);
     Ok(found)
 }
@@ -160,9 +155,7 @@ async fn audit_row_survives_with_metadata_after_ram_drop() {
         .await
         .expect("persist");
 
-    let mut conn = PgConnection::connect(&url)
-        .await
-        .expect("fresh connection");
+    let mut conn = PgConnection::connect(&url).await.expect("fresh connection");
     // SAFETY: schema name is p1_ + alphanumeric from SchemaGuard.
     let set_path = format!("SET search_path TO \"{}\", public", schema.name());
     sqlx::raw_sql(sqlx::AssertSqlSafe(set_path))

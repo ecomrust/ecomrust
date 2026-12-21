@@ -20,7 +20,6 @@ use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
 use tower_http::trace::TraceLayer;
 
 /// Builds the Phase 1 Axum router: `GET /health` only.
-#[must_use]
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
