@@ -17,10 +17,10 @@ use storage_contract::{PersistError, StoragePort};
 use tracing::info;
 use zeroize as _;
 
+pub use error_map::map_sqlx;
 pub use pool::{connect, connect_with_search_path};
 pub use tx::PgTx;
 
-use crate::error_map::map_sqlx;
 use crate::pool::validate_schema_name;
 
 /// Postgres-backed store implementing [`StoragePort`].
