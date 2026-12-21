@@ -3,10 +3,14 @@
 //! Captured logs plus a health body must omit DATABASE_URL, password,
 //! Authorization, cookie, and session token. Health-body scan stays RED until
 //! the health server exists.
+//!
+//! Application logs are structured diagnostics, not the append-only audit
+//! trail (D-09 / AUD-03).
 
 mod common;
 
 use common::require_database_url;
+use observability::{emit_info, is_sensitive_field_name, Redacted};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tracing::subscriber::with_default;
@@ -97,6 +101,20 @@ fn sample_health_body() -> serde_json::Value {
 }
 
 #[test]
+fn redacted_newtype_omits_secrets_from_debug_and_display() {
+    let secret = Redacted::new("postgres://user:password@localhost/ecomrust");
+    let debug = format!("{secret:?}");
+    let display = format!("{secret}");
+    assert_eq!(debug, "[redacted]");
+    assert_eq!(display, "[redacted]");
+    assert!(scan_for_secrets(&debug).is_empty());
+    assert!(scan_for_secrets(&display).is_empty());
+    assert!(is_sensitive_field_name("Authorization"));
+    assert!(is_sensitive_field_name("cookie"));
+    assert!(is_sensitive_field_name("DATABASE_URL"));
+}
+
+#[test]
 fn captured_logs_omit_forbidden_secret_fragments() {
     let _url = require_database_url();
     let buffer = Arc::new(LogBuffer::default());
@@ -106,7 +124,9 @@ fn captured_logs_omit_forbidden_secret_fragments() {
     let subscriber = Registry::default().with(layer);
 
     with_default(subscriber, || {
-        tracing::info!(target: "ecomrust.wave0", "Wave 0 redaction probe without secrets");
+        // Emit via the library helper; do not interpolate secrets into the message.
+        let _held = Redacted::new("Authorization: Bearer session-token-value");
+        emit_info("ecomrust.wave0", "Wave 0 redaction probe without secrets");
     });
 
     let joined = buffer.snapshot().join("\n");
