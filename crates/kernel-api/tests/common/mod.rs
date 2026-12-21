@@ -152,3 +152,103 @@ impl Drop for SchemaGuard {
         }
     }
 }
+
+use axum::body::Body;
+use axum::http::Request;
+use http::header::{CONTENT_TYPE, COOKIE, SET_COOKIE};
+use kernel_api::{AppState, router};
+use storage_postgres::PgStore;
+use tower::ServiceExt;
+
+/// One HTTP exchange against a fresh router built from `store`.
+pub struct Call {
+    /// Response status.
+    pub status: u16,
+    /// Raw body bytes.
+    pub body: Vec<u8>,
+    /// First `Set-Cookie` header, when the response sent one.
+    pub set_cookie: Option<String>,
+}
+
+/// Sends one request. Rebuilds the router so each call owns its service.
+pub async fn oneshot(
+    store: &PgStore,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    json_body: Option<&str>,
+) -> Call {
+    let app = router(AppState::new(store.clone()));
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(raw) = cookie {
+        builder = builder.header(COOKIE, raw);
+    }
+    if json_body.is_some() {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+    }
+    let body = match json_body {
+        Some(raw) => Body::from(raw.to_string()),
+        None => Body::empty(),
+    };
+    let request = builder
+        .body(body)
+        .unwrap_or_else(|e| panic!("request {method} {uri}: {e}"));
+    let response = app
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot {method} {uri}: {e}"));
+    let status = response.status().as_u16();
+    let set_cookie = response
+        .headers()
+        .get(SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_else(|e| panic!("body {method} {uri}: {e}"));
+    Call {
+        status,
+        body: bytes.to_vec(),
+        set_cookie,
+    }
+}
+
+/// Reads the session cookie and checks plain-HTTP attributes.
+///
+/// `HttpOnly` and `SameSite=Lax` are required. `Secure` is not, because these
+/// tests speak plain HTTP.
+pub fn session_cookie(set_cookie: &str) -> String {
+    let lower = set_cookie.to_ascii_lowercase();
+    assert!(
+        lower.contains("httponly"),
+        "session cookie must be HttpOnly: {set_cookie}"
+    );
+    assert!(
+        lower.contains("samesite=lax"),
+        "session cookie must be SameSite=Lax: {set_cookie}"
+    );
+    assert!(
+        !lower.split(';').any(|part| part.trim() == "secure"),
+        "plain HTTP must not mark the session cookie Secure: {set_cookie}"
+    );
+    let pair = set_cookie.split(';').next().expect("cookie pair");
+    let (name, token) = pair.split_once('=').expect("cookie name=value");
+    assert_eq!(name.trim(), "ecomrust_session");
+    let token = token.trim();
+    assert!(!token.is_empty(), "session cookie must carry a token");
+    format!("ecomrust_session={token}")
+}
+
+/// Opens an isolated schema, migrates it, and returns the store plus the guard.
+pub async fn migrated_store() -> (PgStore, SchemaGuard) {
+    let url = require_database_url();
+    let schema = SchemaGuard::create().await;
+    let store = PgStore::connect_with_schema(&url, schema.name())
+        .await
+        .unwrap_or_else(|e| panic!("connect: {e}"));
+    store
+        .migrate()
+        .await
+        .unwrap_or_else(|e| panic!("migrate: {e}"));
+    (store, schema)
+}
