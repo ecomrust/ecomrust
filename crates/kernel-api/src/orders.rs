@@ -11,6 +11,7 @@ use storage_contract::{
     AuditEvent, CatalogInventoryPort, OrderLineRow, OrderOutboxPort, OrderRow, OrderTransition,
     OutboxEventRow, PromotionRow, ReserveOutcome, StockReservationRow, StoragePort, StorageTx,
 };
+use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -59,6 +60,18 @@ pub struct PayOrderRequest {
 pub struct FulfillOrderRequest {
     pub fulfillment_ref: String,
     pub idempotency_key: Option<String>,
+}
+
+/// Request payload for `POST /v1/orders/{id}/fulfillments`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FulfillLinesRequest {
+    /// Fulfillment reference stored on each named line.
+    pub fulfillment_ref: String,
+    /// Open line ids to fulfill in this request.
+    pub line_ids: Vec<Uuid>,
+    /// Required idempotency key for this line fulfillment.
+    pub idempotency_key: String,
 }
 
 /// Query parameters for `GET /v1/audit`.
@@ -123,6 +136,12 @@ pub struct OrderLineResponse {
     pub unit_price_minor: i64,
     pub line_subtotal_minor: i64,
     pub reservation_id: Option<Uuid>,
+    /// Line fulfillment state: `open`, `fulfilled`, or `cancelled`.
+    pub fulfillment_state: String,
+    /// Fulfillment reference stored when the line is fulfilled.
+    pub fulfillment_ref: Option<String>,
+    /// Time the line was marked fulfilled, as RFC 3339.
+    pub fulfilled_at: Option<String>,
 }
 
 impl From<OrderLineRow> for OrderLineResponse {
@@ -136,6 +155,11 @@ impl From<OrderLineRow> for OrderLineResponse {
             unit_price_minor: r.unit_price_minor,
             line_subtotal_minor: r.line_subtotal_minor,
             reservation_id: r.reservation_id,
+            fulfillment_state: r.fulfillment_state,
+            fulfillment_ref: r.fulfillment_ref,
+            fulfilled_at: r
+                .fulfilled_at
+                .map(|at| at.format(&Rfc3339).unwrap_or_default()),
         }
     }
 }
@@ -403,6 +427,9 @@ pub async fn create_order_route(
         unit_price_minor,
         line_subtotal_minor: subtotal_minor,
         reservation_id: Some(reserved_id),
+        fulfillment_state: "open".to_owned(),
+        fulfillment_ref: None,
+        fulfilled_at: None,
     };
     if let Err(e) = tx.insert_order_line(&line).await {
         let _ = tx.rollback().await;
@@ -917,6 +944,148 @@ pub async fn fulfill_order_route(
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
     (StatusCode::OK, Json(OrderResponse::from(updated))).into_response()
+}
+
+/// `POST /v1/orders/{id}/fulfillments` — fulfills named open lines and leaves the order paid while any line stays open.
+pub async fn fulfill_lines_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<FulfillLinesRequest>,
+) -> Response {
+    let actor_id = match authenticate_session(&state, &headers).await {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let fulfillment_ref = match validate_non_empty(&req.fulfillment_ref, "fulfillment_ref") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let idempotency_key = match validate_non_empty(&req.idempotency_key, "idempotency_key") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if req.line_ids.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "line_ids must not be empty");
+    }
+
+    let mut tx = match state.store().begin().await {
+        Ok(t) => t,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+
+    let current = match tx.lock_order(id).await {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::NOT_FOUND, "order not found");
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    if let Err(r) = authorize_user(
+        &state,
+        actor_id,
+        Permission::OrderWrite,
+        ResourceRef::Vendor(current.vendor_id),
+    )
+    .await
+    {
+        let _ = tx.rollback().await;
+        return r;
+    }
+    if current.state != "paid" {
+        let _ = tx.rollback().await;
+        return error_response(
+            StatusCode::CONFLICT,
+            &format!("cannot fulfill lines from state '{}'", current.state),
+        );
+    }
+
+    let lines = match tx.list_order_lines(current.id).await {
+        Ok(lines) => lines,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    for line_id in &req.line_ids {
+        let Some(line) = lines.iter().find(|line| line.id == *line_id) else {
+            let _ = tx.rollback().await;
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "line is not on this order",
+            );
+        };
+        if line.fulfillment_state != "open" {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::CONFLICT, "line is already fulfilled");
+        }
+    }
+
+    for line_id in &req.line_ids {
+        match tx
+            .fulfill_open_line(current.id, *line_id, fulfillment_ref)
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::CONFLICT, "line is already fulfilled");
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
+        }
+    }
+
+    if let Err(e) = tx
+        .insert_order_fulfillment(current.id, idempotency_key, &req.line_ids)
+        .await
+    {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+
+    let line_ids: Vec<String> = req.line_ids.iter().map(ToString::to_string).collect();
+    let payload = json!({
+        "order_id": current.id,
+        "line_ids": line_ids,
+        "fulfillment_ref": fulfillment_ref,
+    })
+    .to_string();
+    let actor_str = actor_id.to_string();
+    let subject_str = current.id.to_string();
+    let audit = AuditEvent {
+        actor: &actor_str,
+        action: "order.lines_fulfilled",
+        subject: Some(&subject_str),
+        payload: Some(payload.as_bytes()),
+    };
+    if let Err(e) = tx.insert_audit(&audit).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+
+    let updated_lines = match tx.list_order_lines(current.id).await {
+        Ok(lines) => lines,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    if let Err(e) = tx.commit().await {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    tracing::info!(order_id = %current.id, line_count = req.line_ids.len(), "order lines fulfilled");
+    (
+        StatusCode::OK,
+        Json(OrderResponse::from(current).with_lines(updated_lines)),
+    )
+        .into_response()
 }
 
 /// `POST /v1/orders/{id}/cancel` — cancels an unfulfilled order (`pending | authorized -> cancelled`) and releases reservation.

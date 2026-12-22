@@ -1770,6 +1770,9 @@ async fn place_rejects_stored_line_with_foreign_warehouse_and_reserves_nothing()
             unit_price_minor: 1000,
             line_subtotal_minor: 1000,
             reservation_id: None,
+            fulfillment_state: "open".to_owned(),
+            fulfillment_ref: None,
+            fulfilled_at: None,
         },
     )
     .await
@@ -2126,6 +2129,9 @@ async fn draft_rejects_inactive_product_and_inactive_variant_on_replace_and_plac
             unit_price_minor: 1000,
             line_subtotal_minor: 1000,
             reservation_id: None,
+            fulfillment_state: "open".to_owned(),
+            fulfillment_ref: None,
+            fulfilled_at: None,
         },
     )
     .await
@@ -2136,4 +2142,298 @@ async fn draft_rejects_inactive_product_and_inactive_variant_on_replace_and_plac
 
     let placed = place_draft(&store, &cookie, draft_id, "place-inactive-1").await;
     assert_eq!(placed.status, 422, "inactive product is rejected on place");
+}
+
+const LINE_FULFILL_PERMISSIONS: &[&str] = &[
+    "catalog.read",
+    "catalog.write",
+    "inventory.manage",
+    "order.read",
+    "order.write",
+    "vendor.create",
+    "vendor_employee.create",
+    "audit.read",
+];
+
+async fn paid_multiline_order(
+    store: &storage_postgres::PgStore,
+    cookie: &str,
+    vendor: Uuid,
+    draft_key: &str,
+    place_key: &str,
+    lines: Value,
+) -> (String, Value) {
+    let draft = create_draft(store, cookie, vendor, draft_key).await;
+    let order_id = draft["id"].as_str().expect("draft id").to_owned();
+    let replaced = put_lines(store, cookie, &order_id, lines).await;
+    assert_eq!(replaced.status, 200, "draft lines must be stored");
+    assert_eq!(
+        place_draft(store, cookie, &order_id, place_key)
+            .await
+            .status,
+        200,
+        "draft must place"
+    );
+    let authorized = oneshot(
+        store,
+        "POST",
+        &format!("/v1/orders/{order_id}/authorize"),
+        Some(cookie),
+        Some(
+            &json!({
+                "payment_ref": format!("AUTH-{place_key}"),
+                "idempotency_key": format!("auth-{place_key}")
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(authorized.status, 200, "placed order must authorize");
+    let paid = oneshot(
+        store,
+        "POST",
+        &format!("/v1/orders/{order_id}/pay"),
+        Some(cookie),
+        Some(
+            &json!({
+                "payment_ref": format!("PAY-{place_key}"),
+                "idempotency_key": format!("pay-{place_key}")
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(paid.status, 200, "authorized order must pay");
+    let body: Value = serde_json::from_slice(
+        &oneshot(
+            store,
+            "GET",
+            &format!("/v1/orders/{order_id}"),
+            Some(cookie),
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("paid order json");
+    assert_eq!(body["state"], "paid");
+    (order_id, body)
+}
+
+fn line_by_warehouse<'a>(order: &'a Value, warehouse_id: &str) -> &'a Value {
+    order["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .find(|line| line["warehouse_id"] == warehouse_id)
+        .unwrap_or_else(|| panic!("missing line for warehouse {warehouse_id}"))
+}
+
+fn outbox_topics(body: &Value) -> Vec<String> {
+    body["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter_map(|event| event["topic"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn one_named_line_fulfills_while_the_sibling_stays_open_and_the_order_stays_paid() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Line Fulfill Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-LF-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-LF-002", 8).await;
+
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-line-ful-1",
+        "place-line-ful-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 2}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+    let stock_a = stock_levels(&store, &cookie, &warehouse_a, &product_a).await;
+    let stock_b = stock_levels(&store, &cookie, &warehouse_b, &product_b).await;
+    let total_before = paid["total_minor"].clone();
+    let discount_before = paid["discount_minor"].clone();
+    let shipping_before = paid["shipping_minor"].clone();
+
+    let before_outbox: Value = serde_json::from_slice(
+        &oneshot(&store, "GET", "/v1/outbox", Some(&cookie), None)
+            .await
+            .body,
+    )
+    .expect("outbox json");
+    let fulfilled_topics_before = outbox_topics(&before_outbox)
+        .into_iter()
+        .filter(|topic| topic == "order.fulfilled")
+        .count();
+
+    let fulfill = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfillments"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "fulfillment_ref": "MANUAL-LINE-001",
+                "line_ids": [line_a],
+                "idempotency_key": "line-ful-1"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(fulfill.status, 200, "one named line must fulfill");
+    let fulfilled: Value = serde_json::from_slice(&fulfill.body).expect("fulfill json");
+    assert_eq!(fulfilled["state"], "paid");
+    assert_eq!(fulfilled["total_minor"], total_before);
+    assert_eq!(fulfilled["discount_minor"], discount_before);
+    assert_eq!(fulfilled["shipping_minor"], shipping_before);
+    let named = line_by_warehouse(&fulfilled, &warehouse_a);
+    assert_eq!(named["fulfillment_state"], "fulfilled");
+    assert_eq!(named["fulfillment_ref"], "MANUAL-LINE-001");
+    assert!(
+        named["fulfilled_at"].as_str().is_some(),
+        "fulfilled line stores fulfilled_at"
+    );
+    let sibling = line_by_warehouse(&fulfilled, &warehouse_b);
+    assert_eq!(sibling["fulfillment_state"], "open");
+    assert!(sibling["fulfillment_ref"].is_null());
+    assert!(sibling["fulfilled_at"].is_null());
+
+    let fetched: Value = serde_json::from_slice(
+        &oneshot(
+            &store,
+            "GET",
+            &format!("/v1/orders/{order_id}"),
+            Some(&cookie),
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("get json");
+    assert_eq!(fetched["state"], "paid");
+    assert_eq!(
+        line_by_warehouse(&fetched, &warehouse_a)["fulfillment_state"],
+        "fulfilled"
+    );
+    assert_eq!(
+        line_by_warehouse(&fetched, &warehouse_b)["fulfillment_state"],
+        "open"
+    );
+    assert_eq!(
+        stock_levels(&store, &cookie, &warehouse_a, &product_a).await,
+        stock_a
+    );
+    assert_eq!(
+        stock_levels(&store, &cookie, &warehouse_b, &product_b).await,
+        stock_b
+    );
+
+    let after_outbox: Value = serde_json::from_slice(
+        &oneshot(&store, "GET", "/v1/outbox", Some(&cookie), None)
+            .await
+            .body,
+    )
+    .expect("outbox json");
+    let fulfilled_topics_after = outbox_topics(&after_outbox)
+        .into_iter()
+        .filter(|topic| topic == "order.fulfilled")
+        .count();
+    assert_eq!(
+        fulfilled_topics_after, fulfilled_topics_before,
+        "partial fulfillment must not append order.fulfilled"
+    );
+
+    let audit: Value = serde_json::from_slice(
+        &oneshot(&store, "GET", "/v1/audit", Some(&cookie), None)
+            .await
+            .body,
+    )
+    .expect("audit json");
+    let actions: Vec<&str> = audit["events"]
+        .as_array()
+        .expect("audit array")
+        .iter()
+        .filter_map(|event| event["action"].as_str())
+        .collect();
+    assert!(
+        actions.contains(&"order.lines_fulfilled"),
+        "partial fulfillment writes order.lines_fulfilled"
+    );
+}
+
+#[tokio::test]
+async fn one_fulfillment_request_marks_both_named_lines_and_leaves_the_third_open() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Two Line Fulfill Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-LF-101", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-LF-102", 8).await;
+    let (product_c, warehouse_c) = seed_catalog(&store, &cookie, vendor, "SKU-LF-103", 8).await;
+
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-line-ful-2",
+        "place-line-ful-2",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1},
+            {"product_id": product_c, "warehouse_id": warehouse_c, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+    let line_b = line_by_warehouse(&paid, &warehouse_b)["id"]
+        .as_str()
+        .expect("line b")
+        .to_owned();
+
+    let fulfill = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfillments"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "fulfillment_ref": "MANUAL-LINE-002",
+                "line_ids": [line_a, line_b],
+                "idempotency_key": "line-ful-2"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(fulfill.status, 200, "both named lines must fulfill");
+    let fulfilled: Value = serde_json::from_slice(&fulfill.body).expect("fulfill json");
+    assert_eq!(fulfilled["state"], "paid");
+    assert_eq!(
+        line_by_warehouse(&fulfilled, &warehouse_a)["fulfillment_state"],
+        "fulfilled"
+    );
+    assert_eq!(
+        line_by_warehouse(&fulfilled, &warehouse_b)["fulfillment_state"],
+        "fulfilled"
+    );
+    assert_eq!(
+        line_by_warehouse(&fulfilled, &warehouse_c)["fulfillment_state"],
+        "open"
+    );
 }

@@ -340,5 +340,8 @@ fn line(
         unit_price_minor,
         line_subtotal_minor: unit_price_minor * quantity,
         reservation_id,
+        fulfillment_state: "open".to_owned(),
+        fulfillment_ref: None,
+        fulfilled_at: None,
     }
 }

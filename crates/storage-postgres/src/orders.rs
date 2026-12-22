@@ -20,7 +20,8 @@ const ORDER_COLUMNS: &str = "id, vendor_id, warehouse_id, product_id, quantity, 
 
 /// Shared order line projection.
 const LINE_COLUMNS: &str = "id, order_id, product_id, variant_id, warehouse_id, quantity, \
-     unit_price_minor, line_subtotal_minor, reservation_id";
+     unit_price_minor, line_subtotal_minor, reservation_id, fulfillment_state, \
+     fulfillment_ref, fulfilled_at";
 
 fn map_order(r: &sqlx::postgres::PgRow) -> OrderRow {
     OrderRow {
@@ -62,6 +63,9 @@ fn map_line(r: &sqlx::postgres::PgRow) -> OrderLineRow {
         unit_price_minor: r.get("unit_price_minor"),
         line_subtotal_minor: r.get("line_subtotal_minor"),
         reservation_id: r.get("reservation_id"),
+        fulfillment_state: r.get("fulfillment_state"),
+        fulfillment_ref: r.get("fulfillment_ref"),
+        fulfilled_at: r.get("fulfilled_at"),
     }
 }
 
@@ -254,8 +258,9 @@ impl OrderOutboxPort for PgTx {
         let tx = self.tx_mut()?;
         sqlx::query(
             "INSERT INTO order_lines (id, order_id, product_id, variant_id, warehouse_id, \
-                    quantity, unit_price_minor, line_subtotal_minor, reservation_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                    quantity, unit_price_minor, line_subtotal_minor, reservation_id, \
+                    fulfillment_state, fulfillment_ref, fulfilled_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(line.id)
         .bind(line.order_id)
@@ -266,6 +271,9 @@ impl OrderOutboxPort for PgTx {
         .bind(line.unit_price_minor)
         .bind(line.line_subtotal_minor)
         .bind(line.reservation_id)
+        .bind(&line.fulfillment_state)
+        .bind(&line.fulfillment_ref)
+        .bind(line.fulfilled_at)
         .execute(&mut **tx)
         .await
         .map_err(crate::error_map::map_sqlx)?;
@@ -300,8 +308,9 @@ impl OrderOutboxPort for PgTx {
         for line in lines {
             sqlx::query(
                 "INSERT INTO order_lines (id, order_id, product_id, variant_id, warehouse_id, \
-                        quantity, unit_price_minor, line_subtotal_minor, reservation_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                        quantity, unit_price_minor, line_subtotal_minor, reservation_id, \
+                        fulfillment_state, fulfillment_ref, fulfilled_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
             )
             .bind(line.id)
             .bind(order_id)
@@ -312,10 +321,87 @@ impl OrderOutboxPort for PgTx {
             .bind(line.unit_price_minor)
             .bind(line.line_subtotal_minor)
             .bind(line.reservation_id)
+            .bind(&line.fulfillment_state)
+            .bind(&line.fulfillment_ref)
+            .bind(line.fulfilled_at)
             .execute(&mut **tx)
             .await
             .map_err(crate::error_map::map_sqlx)?;
         }
+        Ok(())
+    }
+
+    async fn lock_order(&mut self, id: Uuid) -> Result<Option<OrderRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let sql = format!("SELECT {ORDER_COLUMNS} FROM orders WHERE id = $1 FOR UPDATE");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(crate::error_map::map_sqlx)?;
+        Ok(row.as_ref().map(map_order))
+    }
+
+    async fn fulfill_open_line(
+        &mut self,
+        order_id: Uuid,
+        line_id: Uuid,
+        fulfillment_ref: &str,
+    ) -> Result<Option<OrderLineRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let sql = format!(
+            "UPDATE order_lines \
+             SET fulfillment_state = 'fulfilled', \
+                 fulfillment_ref = $3, \
+                 fulfilled_at = now() \
+             WHERE id = $1 AND order_id = $2 AND fulfillment_state = 'open' \
+             RETURNING {LINE_COLUMNS}"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(line_id)
+            .bind(order_id)
+            .bind(fulfillment_ref)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(crate::error_map::map_sqlx)?;
+        Ok(row.as_ref().map(map_line))
+    }
+
+    async fn find_order_fulfillment(
+        &mut self,
+        order_id: Uuid,
+        idempotency_key: &str,
+    ) -> Result<Option<Vec<Uuid>>, PersistError> {
+        let tx = self.tx_mut()?;
+        let row = sqlx::query(
+            "SELECT line_ids FROM order_fulfillments \
+             WHERE order_id = $1 AND idempotency_key = $2",
+        )
+        .bind(order_id)
+        .bind(idempotency_key)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(row.map(|r| r.get("line_ids")))
+    }
+
+    async fn insert_order_fulfillment(
+        &mut self,
+        order_id: Uuid,
+        idempotency_key: &str,
+        line_ids: &[Uuid],
+    ) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "INSERT INTO order_fulfillments (order_id, idempotency_key, line_ids) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(order_id)
+        .bind(idempotency_key)
+        .bind(line_ids)
+        .execute(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
         Ok(())
     }
 

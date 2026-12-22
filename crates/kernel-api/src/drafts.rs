@@ -532,6 +532,9 @@ pub async fn replace_draft_route(
             unit_price_minor: p.unit_price_minor,
             line_subtotal_minor: p.unit_price_minor.saturating_mul(p.quantity),
             reservation_id: None,
+            fulfillment_state: "open".to_owned(),
+            fulfillment_ref: None,
+            fulfilled_at: None,
         })
         .collect();
     if let Err(e) = tx.replace_order_lines(row.id, &lines).await {
@@ -716,6 +719,9 @@ pub async fn place_draft_route(
             unit_price_minor: p.unit_price_minor,
             line_subtotal_minor: p.unit_price_minor.saturating_mul(p.quantity),
             reservation_id: Some(reservation_id),
+            fulfillment_state: "open".to_owned(),
+            fulfillment_ref: None,
+            fulfilled_at: None,
         });
     }
     if let Err(e) = tx.replace_order_lines(row.id, &placed_lines).await {

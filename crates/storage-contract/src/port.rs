@@ -688,6 +688,12 @@ pub struct OrderLineRow {
     pub line_subtotal_minor: i64,
     /// Stock reservation UUID held for this line, if any.
     pub reservation_id: Option<Uuid>,
+    /// Line fulfillment state: `open`, `fulfilled`, or `cancelled`.
+    pub fulfillment_state: String,
+    /// Fulfillment reference stored when the line is fulfilled.
+    pub fulfillment_ref: Option<String>,
+    /// Time the line was marked fulfilled.
+    pub fulfilled_at: Option<OffsetDateTime>,
 }
 
 /// Parameters for an atomic order state transition.
@@ -933,6 +939,37 @@ pub trait OrderOutboxPort {
         &mut self,
         order_id: Uuid,
         lines: &[OrderLineRow],
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Loads one order and locks its row until the transaction ends.
+    fn lock_order(
+        &mut self,
+        id: Uuid,
+    ) -> impl Future<Output = Result<Option<OrderRow>, PersistError>> + Send;
+
+    /// Marks one open line fulfilled when it belongs to `order_id`.
+    ///
+    /// Returns `Ok(None)` when the line is missing or is no longer open.
+    fn fulfill_open_line(
+        &mut self,
+        order_id: Uuid,
+        line_id: Uuid,
+        fulfillment_ref: &str,
+    ) -> impl Future<Output = Result<Option<OrderLineRow>, PersistError>> + Send;
+
+    /// Returns the line ids stored for one order fulfillment idempotency key.
+    fn find_order_fulfillment(
+        &mut self,
+        order_id: Uuid,
+        idempotency_key: &str,
+    ) -> impl Future<Output = Result<Option<Vec<Uuid>>, PersistError>> + Send;
+
+    /// Records the line ids fulfilled under one order idempotency key.
+    fn insert_order_fulfillment(
+        &mut self,
+        order_id: Uuid,
+        idempotency_key: &str,
+        line_ids: &[Uuid],
     ) -> impl Future<Output = Result<(), PersistError>> + Send;
 
     /// Lists outbox events ordered by creation time ascending.
