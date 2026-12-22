@@ -806,6 +806,7 @@ pub async fn place_draft_route(
             "currency": updated.currency,
             "line_count": placed_lines.len(),
         }),
+        published: false,
     };
     if let Err(e) = tx.append_outbox_event(&event).await {
         let _ = tx.rollback().await;

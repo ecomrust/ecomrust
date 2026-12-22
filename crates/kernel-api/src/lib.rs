@@ -18,6 +18,7 @@ mod config;
 mod drafts;
 mod health;
 mod media;
+mod notify;
 mod openapi;
 mod orders;
 mod plugins;
@@ -26,6 +27,7 @@ mod session;
 
 pub use config::{Config, ConfigError};
 pub use health::{AppState, HealthStatus, health};
+pub use notify::{DispatchReport, dispatch_outbox};
 
 use std::time::Duration;
 

@@ -893,6 +893,8 @@ pub struct OutboxEventRow {
     pub topic: String,
     /// JSON payload.
     pub payload: serde_json::Value,
+    /// True after the dispatcher has finished bookkeeping for this row.
+    pub published: bool,
 }
 
 /// Read-only audit event projection.
@@ -1037,6 +1039,18 @@ pub trait OrderOutboxPort {
     fn list_outbox_events(
         &mut self,
     ) -> impl Future<Output = Result<Vec<OutboxEventRow>, PersistError>> + Send;
+
+    /// Claims unpublished lifecycle rows whose lease is absent or expired.
+    fn claim_lifecycle_outbox(
+        &mut self,
+        limit: i64,
+    ) -> impl Future<Output = Result<Vec<OutboxEventRow>, PersistError>> + Send;
+
+    /// Marks one claimed outbox row published.
+    fn mark_outbox_published(
+        &mut self,
+        event_id: Uuid,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
 
     /// Lists recent audit events ordered by creation time descending.
     fn list_audit_records(

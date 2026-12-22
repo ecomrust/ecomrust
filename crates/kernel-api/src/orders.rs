@@ -581,6 +581,7 @@ pub async fn create_order_route(
             "tax_minor": created.tax_minor,
             "currency": created.currency,
         }),
+        published: false,
     };
     if let Err(e) = tx.append_outbox_event(&event).await {
         let _ = tx.rollback().await;
@@ -793,6 +794,7 @@ pub async fn authorize_order_route(
             "order_id": updated.id,
             "payment_ref": updated.payment_ref,
         }),
+        published: false,
     };
     if let Err(e) = tx.append_outbox_event(&event).await {
         let _ = tx.rollback().await;
@@ -953,6 +955,7 @@ async fn capture_or_pay_inner(
             "order_id": updated.id,
             "payment_ref": updated.payment_ref,
         }),
+        published: false,
     };
     if let Err(e) = tx.append_outbox_event(&event).await {
         let _ = tx.rollback().await;
@@ -1614,6 +1617,7 @@ pub async fn return_line_route(
             "line_id": line_id,
             "return_id": recorded.id,
         }),
+        published: false,
     };
     if let Err(e) = tx.append_outbox_event(&returned_event).await {
         let _ = tx.rollback().await;
@@ -1639,6 +1643,7 @@ pub async fn return_line_route(
                 "refund_minor": refund_minor,
                 "refunded_minor": updated.refunded_minor,
             }),
+            published: false,
         };
         if let Err(e) = tx.append_outbox_event(&refund_event).await {
             let _ = tx.rollback().await;
@@ -1748,6 +1753,7 @@ where
             "order_id": updated.id,
             "fulfillment_ref": updated.fulfillment_ref,
         }),
+        published: false,
     };
     if let Err(e) = tx.append_outbox_event(&event).await {
         return Err(error_response(
@@ -1871,6 +1877,7 @@ pub async fn cancel_order_route(
         payload: json!({
             "order_id": updated.id,
         }),
+        published: false,
     };
     if let Err(e) = tx.append_outbox_event(&event).await {
         let _ = tx.rollback().await;

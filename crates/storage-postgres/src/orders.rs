@@ -9,6 +9,16 @@ use uuid::Uuid;
 
 use crate::PgTx;
 
+fn map_outbox(row: sqlx::postgres::PgRow) -> OutboxEventRow {
+    let published_at: Option<time::OffsetDateTime> = row.get("published_at");
+    OutboxEventRow {
+        id: row.get("id"),
+        topic: row.get("topic"),
+        payload: row.get("payload"),
+        published: published_at.is_some(),
+    }
+}
+
 /// Shared order projection. Every SELECT and RETURNING clause uses this list so
 /// `map_order` always sees the same columns.
 const ORDER_COLUMNS: &str = "id, vendor_id, warehouse_id, product_id, quantity, currency, \
@@ -508,19 +518,53 @@ impl OrderOutboxPort for PgTx {
 
     async fn list_outbox_events(&mut self) -> Result<Vec<OutboxEventRow>, PersistError> {
         let tx = self.tx_mut()?;
-        let rows =
-            sqlx::query("SELECT id, topic, payload FROM outbox_events ORDER BY created_at ASC")
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(crate::error_map::map_sqlx)?;
-        Ok(rows
-            .into_iter()
-            .map(|r| OutboxEventRow {
-                id: r.get("id"),
-                topic: r.get("topic"),
-                payload: r.get("payload"),
-            })
-            .collect())
+        let rows = sqlx::query(
+            "SELECT id, topic, payload, published_at FROM outbox_events ORDER BY created_at ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(rows.into_iter().map(map_outbox).collect())
+    }
+
+    async fn claim_lifecycle_outbox(
+        &mut self,
+        limit: i64,
+    ) -> Result<Vec<OutboxEventRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let rows = sqlx::query(
+            "UPDATE outbox_events SET claimed_until = now() + interval '30 seconds' \
+             WHERE id IN ( \
+               SELECT id FROM outbox_events \
+               WHERE published_at IS NULL \
+                 AND (claimed_until IS NULL OR claimed_until < now()) \
+                 AND topic IN ( \
+                   'order.created', 'order.placed', 'order.authorized', 'order.paid', \
+                   'order.fulfilled', 'order.cancelled', 'order.returned', 'order.refunded' \
+                 ) \
+               ORDER BY created_at ASC \
+               FOR UPDATE SKIP LOCKED \
+               LIMIT $1 \
+             ) \
+             RETURNING id, topic, payload, published_at",
+        )
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(rows.into_iter().map(map_outbox).collect())
+    }
+
+    async fn mark_outbox_published(&mut self, event_id: Uuid) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "UPDATE outbox_events SET published_at = now(), claimed_until = NULL WHERE id = $1",
+        )
+        .bind(event_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(())
     }
 
     async fn list_audit_records(
