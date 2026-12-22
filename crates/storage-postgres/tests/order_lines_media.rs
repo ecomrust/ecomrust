@@ -77,6 +77,10 @@ fn draft_order(vendor_id: Uuid) -> OrderRow {
         fulfill_idempotency_key: None,
         tax_bps: 1000,
         place_idempotency_key: None,
+        promotion_id: None,
+        discount_minor: 0,
+        shipping_minor: 0,
+        shipping_quote_id: None,
     }
 }
 

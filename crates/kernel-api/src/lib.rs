@@ -21,6 +21,7 @@ mod media;
 mod openapi;
 mod orders;
 mod plugins;
+mod promotions;
 mod session;
 
 pub use config::{Config, ConfigError};
@@ -127,6 +128,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/order-drafts/{id}/cancel",
             post(drafts::cancel_draft_route),
+        )
+        .route("/v1/promotions", post(promotions::create_promotion_route))
+        .route(
+            "/v1/orders/{id}/promotion",
+            post(promotions::apply_promotion_route),
         )
         .route("/v1/orders/{id}", get(orders::get_order_route))
         .route(

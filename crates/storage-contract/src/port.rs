@@ -657,6 +657,14 @@ pub struct OrderRow {
     pub pay_idempotency_key: Option<String>,
     /// Optional idempotency key recorded on fulfillment.
     pub fulfill_idempotency_key: Option<String>,
+    /// Applied promotion UUID, when a promotion is stored on the order.
+    pub promotion_id: Option<Uuid>,
+    /// Promotion discount in minor currency units.
+    pub discount_minor: i64,
+    /// Chosen shipping amount in minor currency units.
+    pub shipping_minor: i64,
+    /// Chosen shipping quote UUID, when a quote is stored on the order.
+    pub shipping_quote_id: Option<Uuid>,
 }
 
 /// Persisted order line row. An order owns one or more lines.
@@ -735,6 +743,110 @@ pub struct DraftOrderUpdate<'a> {
     pub reservation_id: Option<Uuid>,
     /// Placement idempotency key, recorded when the draft is placed.
     pub place_idempotency_key: Option<&'a str>,
+    /// Applied promotion UUID written with this totals update.
+    pub promotion_id: Option<Uuid>,
+    /// Promotion discount in minor units written with this totals update.
+    pub discount_minor: i64,
+    /// Chosen shipping amount in minor units written with this totals update.
+    pub shipping_minor: i64,
+    /// Chosen shipping quote UUID written with this totals update.
+    pub shipping_quote_id: Option<Uuid>,
+}
+
+/// Vendor-scoped promotion row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotionRow {
+    /// Promotion UUID.
+    pub id: Uuid,
+    /// Owning vendor UUID.
+    pub vendor_id: Uuid,
+    /// Normalized voucher code, unique per vendor.
+    pub code: String,
+    /// Discount kind: `fixed` or `percent_bps`.
+    pub kind: String,
+    /// Fixed minor units, or percent in basis points.
+    pub value: i64,
+    /// Whether the promotion may be applied.
+    pub active: bool,
+}
+
+/// Kernel-held shipping rate for one vendor method.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShippingRateRow {
+    /// Rate UUID.
+    pub id: Uuid,
+    /// Owning vendor UUID.
+    pub vendor_id: Uuid,
+    /// Normalized shipping method code, unique per vendor.
+    pub method_code: String,
+    /// Shipping amount in minor currency units.
+    pub amount_minor: i64,
+    /// ISO 4217 currency code.
+    pub currency: String,
+    /// Whether the rate may be quoted.
+    pub active: bool,
+}
+
+/// One stored shipping quote. History keeps every quote row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShippingQuoteRow {
+    /// Quote UUID.
+    pub id: Uuid,
+    /// Order UUID this quote belongs to.
+    pub order_id: Uuid,
+    /// Method code copied from the rate.
+    pub method_code: String,
+    /// Amount copied from the rate, in minor units.
+    pub amount_minor: i64,
+    /// Currency copied from the rate.
+    pub currency: String,
+}
+
+/// Promotion, shipping-rate, and shipping-quote persistence port.
+pub trait PromotionShippingPort {
+    /// Inserts a promotion. A duplicate vendor code returns [`PersistError::Conflict`].
+    fn create_promotion(
+        &mut self,
+        row: &PromotionRow,
+    ) -> impl Future<Output = Result<PromotionRow, PersistError>> + Send;
+
+    /// Loads a promotion by vendor and normalized code, including inactive rows.
+    fn find_promotion_by_vendor_code(
+        &mut self,
+        vendor_id: Uuid,
+        code: &str,
+    ) -> impl Future<Output = Result<Option<PromotionRow>, PersistError>> + Send;
+
+    /// Loads a promotion by UUID.
+    fn find_promotion(
+        &mut self,
+        id: Uuid,
+    ) -> impl Future<Output = Result<Option<PromotionRow>, PersistError>> + Send;
+
+    /// Inserts a shipping rate. A duplicate vendor method returns [`PersistError::Conflict`].
+    fn create_shipping_rate(
+        &mut self,
+        row: &ShippingRateRow,
+    ) -> impl Future<Output = Result<ShippingRateRow, PersistError>> + Send;
+
+    /// Loads an active shipping rate by vendor and normalized method code.
+    fn find_active_shipping_rate(
+        &mut self,
+        vendor_id: Uuid,
+        method_code: &str,
+    ) -> impl Future<Output = Result<Option<ShippingRateRow>, PersistError>> + Send;
+
+    /// Inserts one shipping quote history row.
+    fn insert_shipping_quote(
+        &mut self,
+        row: &ShippingQuoteRow,
+    ) -> impl Future<Output = Result<ShippingQuoteRow, PersistError>> + Send;
+
+    /// Lists shipping quotes for one order, oldest first.
+    fn list_shipping_quotes(
+        &mut self,
+        order_id: Uuid,
+    ) -> impl Future<Output = Result<Vec<ShippingQuoteRow>, PersistError>> + Send;
 }
 
 /// Persisted transactional outbox event row.
