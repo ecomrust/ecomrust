@@ -132,12 +132,34 @@ async fn openapi_spec() -> Json<Value> {
             }
         }
     });
-    if let (Some(paths), Value::Object(media)) =
-        (doc["paths"].as_object_mut(), product_media_paths())
-    {
-        paths.extend(media);
+    if let Some(paths) = doc["paths"].as_object_mut() {
+        for extra in [product_media_paths(), order_draft_paths()] {
+            if let Value::Object(map) = extra {
+                paths.extend(map);
+            }
+        }
     }
     Json(doc)
+}
+
+/// Draft order paths. Built apart from the main document so the `json!` macro
+/// stays within its recursion limit.
+fn order_draft_paths() -> Value {
+    json!({
+            "/v1/order-drafts": {
+                "post": { "summary": "Create an empty draft order (state draft). Reserves no stock. A repeated idempotency_key returns the existing draft (200). Requires order.write on the vendor." }
+            },
+            "/v1/order-drafts/{id}": {
+                "get": { "summary": "Get a draft with its lines. Returns 404 for orders that are not drafts." },
+                "put": { "summary": "Replace all draft lines and recompute totals using current prices. Rejects empty lines (400), another vendor's product, variant, or warehouse (422), and mixed currencies (422). Reserves no stock. Returns 409 if the order is not a draft." }
+            },
+            "/v1/order-drafts/{id}/place": {
+                "post": { "summary": "Place a draft: snapshot prices, reserve stock per line in one transaction, and move the order to pending. Requires an idempotency_key; a repeat with the same key returns the placed order (200). Returns 422 for a draft with no lines and 409 when stock is insufficient (nothing is reserved)." }
+            },
+            "/v1/order-drafts/{id}/cancel": {
+                "post": { "summary": "Cancel a draft (draft -> cancelled). Draft lines hold no stock, so nothing is released. Returns 409 if the order is not a draft." }
+            }
+    })
 }
 
 /// Product media paths. Built apart from the main document so the `json!` macro
