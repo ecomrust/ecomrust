@@ -138,6 +138,9 @@ where
         if product.vendor_id != vendor_id {
             return Err(unprocessable("product belongs to another vendor"));
         }
+        if !product.active {
+            return Err(unprocessable("product is inactive"));
+        }
         if !warehouses
             .iter()
             .any(|w| w.id == spec.warehouse_id && w.vendor_id == vendor_id)
@@ -154,6 +157,9 @@ where
                 let Some(variant) = variants.iter().find(|v| v.id == variant_id) else {
                     return Err(unprocessable("variant does not belong to product"));
                 };
+                if !variant.active {
+                    return Err(unprocessable("variant is inactive"));
+                }
                 variant.price_minor.unwrap_or(product.price_minor)
             }
         };

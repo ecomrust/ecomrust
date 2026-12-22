@@ -2040,3 +2040,100 @@ async fn place_key_reused_on_another_draft_conflicts_and_reserves_nothing() {
     .expect("json");
     assert_eq!(fetched["state"], "draft", "the second draft stays a draft");
 }
+
+#[tokio::test]
+async fn draft_rejects_inactive_product_and_inactive_variant_on_replace_and_place() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Inactive Vendor").await;
+    let (active_product, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor, "SKU-ACT-001", 10).await;
+    let warehouse_uuid: Uuid = warehouse_id.parse().expect("uuid");
+    let active_product_uuid: Uuid = active_product.parse().expect("uuid");
+
+    let inactive_product_id = Uuid::now_v7();
+    let inactive_variant_id = Uuid::now_v7();
+    let mut tx = storage_contract::StoragePort::begin(&store)
+        .await
+        .expect("begin");
+    <storage_postgres::PgTx as storage_contract::CatalogInventoryPort>::create_product(
+        &mut tx,
+        &storage_contract::ProductRow {
+            id: inactive_product_id,
+            vendor_id: vendor,
+            sku: "SKU-INACT-001".to_owned(),
+            title: "Inactive Product".to_owned(),
+            currency: "USD".to_owned(),
+            price_minor: 1000,
+            active: false,
+        },
+    )
+    .await
+    .expect("create inactive product");
+    <storage_postgres::PgTx as storage_contract::CatalogInventoryPort>::create_product_variants(
+        &mut tx,
+        &[storage_contract::ProductVariantRow {
+            id: inactive_variant_id,
+            product_id: active_product_uuid,
+            sku: "SKU-ACT-001-INACT".to_owned(),
+            size: "M".to_owned(),
+            color: "Gray".to_owned(),
+            price_minor: Some(1200),
+            active: false,
+        }],
+    )
+    .await
+    .expect("create inactive variant");
+    storage_contract::StorageTx::commit(tx)
+        .await
+        .expect("commit");
+
+    let draft = create_draft(&store, &cookie, vendor, "draft-inactive-1").await;
+    let draft_id = draft["id"].as_str().expect("draft id");
+
+    let resp = put_lines(
+        &store,
+        &cookie,
+        draft_id,
+        json!([{"product_id": inactive_product_id, "warehouse_id": warehouse_id, "quantity": 1}]),
+    )
+    .await;
+    assert_eq!(resp.status, 422, "inactive product is rejected on replace");
+
+    let resp = put_lines(
+        &store,
+        &cookie,
+        draft_id,
+        json!([{"product_id": active_product, "variant_id": inactive_variant_id, "warehouse_id": warehouse_id, "quantity": 1}]),
+    )
+    .await;
+    assert_eq!(resp.status, 422, "inactive variant is rejected on replace");
+
+    // Also verify place rejects a stored line pointing at an inactive product.
+    let draft_uuid: Uuid = draft_id.parse().expect("uuid");
+    let mut tx = storage_contract::StoragePort::begin(&store)
+        .await
+        .expect("begin");
+    <storage_postgres::PgTx as storage_contract::OrderOutboxPort>::insert_order_line(
+        &mut tx,
+        &storage_contract::OrderLineRow {
+            id: Uuid::now_v7(),
+            order_id: draft_uuid,
+            product_id: inactive_product_id,
+            variant_id: None,
+            warehouse_id: warehouse_uuid,
+            quantity: 1,
+            unit_price_minor: 1000,
+            line_subtotal_minor: 1000,
+            reservation_id: None,
+        },
+    )
+    .await
+    .expect("insert line");
+    storage_contract::StorageTx::commit(tx)
+        .await
+        .expect("commit");
+
+    let placed = place_draft(&store, &cookie, draft_id, "place-inactive-1").await;
+    assert_eq!(placed.status, 422, "inactive product is rejected on place");
+}
