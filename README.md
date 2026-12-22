@@ -30,6 +30,14 @@ Each delivery is signed with HMAC-SHA256 over `timestamp + "." + raw body`. Subs
 
 Manual payment stays the default when no payment plugin is installed. Headquarters store the sandbox processor origin with `PUT /v1/payments/sandbox`. An installed payment plugin needs an explicit `http_outbound` grant. The host then calls `POST /authorize`, `POST /capture`, or `POST /refund` on that origin before authorize, capture, pay, or a recorded refund commits. The plugin does not open a socket. A processor failure leaves the order unchanged. Tests use a local fake and no live merchant credentials.
 
+## Shopper
+
+Shoppers read the public catalog with no staff session. The four reads are `GET /v1/store/products`, `GET /v1/store/products/{id}`, `GET /v1/store/products/{id}/media`, and `GET /v1/store/products/{id}/media/{media_id}/content`.
+
+A public product includes `id`, `vendor_id`, `title`, `currency`, `price_minor`, and `variants`. A public variant includes `id`, `size`, `color`, and `price_minor`. Variant `price_minor` is the effective price. A public media item includes `id`, `product_id`, `content_type`, `byte_size`, and `created_at`.
+
+An inactive or missing product returns 404. Staff `/v1/products` routes still require a session. This phase adds no pagination, no vendor filter, and no guest checkout.
+
 ```
 assets/brand/ecomrust-svg-black-logo.svg
 ```
