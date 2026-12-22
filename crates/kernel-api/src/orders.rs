@@ -846,7 +846,7 @@ async fn capture_or_pay_inner(
     (StatusCode::OK, Json(OrderResponse::from(updated))).into_response()
 }
 
-/// `POST /v1/orders/{id}/fulfill` — completes manual fulfillment (`paid -> fulfilled`) and writes outbox + audit.
+/// `POST /v1/orders/{id}/fulfill` — closes every still-open line, then marks the paid order fulfilled.
 pub async fn fulfill_order_route(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -871,7 +871,7 @@ pub async fn fulfill_order_route(
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
 
-    let current = match tx.get_order(id).await {
+    let current = match tx.lock_order(id).await {
         Ok(Some(o)) => o,
         Ok(None) => {
             let _ = tx.rollback().await;
@@ -882,13 +882,26 @@ pub async fn fulfill_order_route(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
-    if let Err(r) = authorize_user(
-        &state,
-        actor_id,
-        Permission::OrderWrite,
-        ResourceRef::Vendor(current.vendor_id),
-    )
-    .await
+    if let Err(r) = require_order_write(&state, actor_id).await {
+        let _ = tx.rollback().await;
+        return r;
+    }
+
+    let lines = match tx.list_order_lines(current.id).await {
+        Ok(lines) => lines,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    let open_warehouses: Vec<Uuid> = lines
+        .iter()
+        .filter(|line| line.fulfillment_state == "open")
+        .map(|line| line.warehouse_id)
+        .collect();
+    if let Err(r) =
+        authorize_fulfillment_warehouses(&state, actor_id, current.vendor_id, &open_warehouses)
+            .await
     {
         let _ = tx.rollback().await;
         return r;
@@ -900,64 +913,64 @@ pub async fn fulfill_order_route(
         let _ = tx.commit().await;
         return (StatusCode::OK, Json(OrderResponse::from(current))).into_response();
     }
+    if current.state != "paid" {
+        let _ = tx.rollback().await;
+        return error_response(
+            StatusCode::CONFLICT,
+            &format!("cannot fulfill order from state '{}'", current.state),
+        );
+    }
 
-    let updated = match tx
-        .transition_order_state(OrderTransition {
-            id,
-            expected_state: "paid",
-            next_state: "fulfilled",
-            payment_ref: None,
-            fulfillment_ref: Some(fulfillment_ref),
-            authorize_idempotency_key: None,
-            pay_idempotency_key: None,
-            fulfill_idempotency_key: idem_key,
-        })
-        .await
-    {
-        Ok(Some(o)) => o,
-        Ok(None) => {
-            let _ = tx.rollback().await;
-            return error_response(
-                StatusCode::CONFLICT,
-                &format!("cannot fulfill order from state '{}'", current.state),
-            );
+    for line in lines.iter().filter(|line| line.fulfillment_state == "open") {
+        match tx
+            .fulfill_open_line(current.id, line.id, fulfillment_ref)
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::CONFLICT, "line is already fulfilled");
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
         }
+    }
+
+    let updated_lines = match tx.list_order_lines(current.id).await {
+        Ok(lines) => lines,
         Err(e) => {
             let _ = tx.rollback().await;
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
-
-    let event = OutboxEventRow {
-        id: Uuid::now_v7(),
-        topic: "order.fulfilled".to_owned(),
-        payload: json!({
-            "order_id": updated.id,
-            "fulfillment_ref": updated.fulfillment_ref,
-        }),
+    let updated = match complete_paid_order_if_closed(
+        &mut tx,
+        current,
+        fulfillment_ref,
+        actor_id,
+        &updated_lines,
+        idem_key,
+    )
+    .await
+    {
+        Ok(order) => order,
+        Err(response) => {
+            let _ = tx.rollback().await;
+            return response;
+        }
     };
-    if let Err(e) = tx.append_outbox_event(&event).await {
-        let _ = tx.rollback().await;
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-
-    let actor_str = actor_id.to_string();
-    let subject_str = updated.id.to_string();
-    let audit = AuditEvent {
-        actor: &actor_str,
-        action: "order.fulfilled",
-        subject: Some(&subject_str),
-        payload: None,
-    };
-    if let Err(e) = tx.insert_audit(&audit).await {
-        let _ = tx.rollback().await;
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
 
     if let Err(e) = tx.commit().await {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
-    (StatusCode::OK, Json(OrderResponse::from(updated))).into_response()
+    tracing::info!(order_id = %updated.id, "order fulfilled");
+    (
+        StatusCode::OK,
+        Json(OrderResponse::from(updated).with_lines(updated_lines)),
+    )
+        .into_response()
 }
 
 /// `POST /v1/orders/{id}/fulfillments` — fulfills named open lines. The order stays paid while any line is open and becomes fulfilled when every line is closed.
@@ -1144,6 +1157,7 @@ pub async fn fulfill_lines_route(
         fulfillment_ref,
         actor_id,
         &updated_lines,
+        None,
     )
     .await
     {
@@ -1173,6 +1187,7 @@ async fn complete_paid_order_if_closed<T>(
     fulfillment_ref: &str,
     actor_id: Uuid,
     lines: &[OrderLineRow],
+    fulfill_idempotency_key: Option<&str>,
 ) -> Result<OrderRow, Response>
 where
     T: OrderOutboxPort + StorageTx,
@@ -1190,7 +1205,7 @@ where
             fulfillment_ref: Some(fulfillment_ref),
             authorize_idempotency_key: None,
             pay_idempotency_key: None,
-            fulfill_idempotency_key: None,
+            fulfill_idempotency_key,
         })
         .await
     {

@@ -179,6 +179,26 @@ async fn full_api_order_lifecycle_outbox_and_audit() {
     let fulfilled: Value = serde_json::from_slice(&fulfill.body).expect("json");
     assert_eq!(fulfilled["state"], "fulfilled");
     assert_eq!(fulfilled["fulfillment_ref"], "MANUAL-SHIP-001");
+    let fulfilled_order: Value = serde_json::from_slice(
+        &oneshot(
+            &store,
+            "GET",
+            &format!("/v1/orders/{order_id}"),
+            Some(&cookie),
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    assert!(
+        fulfilled_order["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .all(|line| line["fulfillment_state"] == "fulfilled"),
+        "compatibility fulfill closes every line"
+    );
 
     // 4. Create second order for qty 3 and cancel -> stock released back to 8
     let order2_resp = oneshot(
@@ -1160,13 +1180,13 @@ async fn vendor_staff_cookie(
     session_cookie(login.set_cookie.as_deref().expect("cookie"))
 }
 
-/// Reads `(on_hand, reserved)` for one warehouse and product.
+/// Reads `(on_hand, reserved, available)` for one warehouse and product.
 async fn stock_levels(
     store: &storage_postgres::PgStore,
     cookie: &str,
     warehouse_id: &str,
     product_id: &str,
-) -> (i64, i64) {
+) -> (i64, i64, i64) {
     let level: Value = serde_json::from_slice(
         &oneshot(
             store,
@@ -1182,6 +1202,7 @@ async fn stock_levels(
     (
         level["on_hand"].as_i64().expect("on_hand"),
         level["reserved"].as_i64().expect("reserved"),
+        level["available"].as_i64().expect("available"),
     )
 }
 
@@ -1311,7 +1332,7 @@ async fn draft_create_is_idempotent_defaults_tax_and_reserves_nothing() {
     .expect("json");
     assert_eq!(explicit["tax_bps"], 500);
 
-    let (_, reserved) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
+    let (_, reserved, _) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
     assert_eq!(reserved, 0, "draft create must not reserve stock");
 }
 
@@ -1379,7 +1400,7 @@ async fn draft_replace_keeps_duplicate_lines_rejects_empty_and_reserves_nothing(
         "a draft has no legacy reservation"
     );
 
-    let (_, reserved) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
+    let (_, reserved, _) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
     assert_eq!(reserved, 0, "replace must not reserve stock");
 }
 
@@ -1572,7 +1593,7 @@ async fn place_reserves_each_line_snapshots_prices_applies_tax_once_and_is_idemp
         "price snapshot from the product"
     );
 
-    let (_, reserved) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
+    let (_, reserved, _) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
     assert_eq!(reserved, 5, "one reservation per line, quantities summed");
 
     let again = place_draft(&store, &cookie, draft_id, "place-key-1").await;
@@ -1582,7 +1603,8 @@ async fn place_reserves_each_line_snapshots_prices_applies_tax_once_and_is_idemp
     );
     let again: Value = serde_json::from_slice(&again.body).expect("json");
     assert_eq!(again["id"], order["id"]);
-    let (_, reserved_after_retry) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
+    let (_, reserved_after_retry, _) =
+        stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
     assert_eq!(
         reserved_after_retry, 5,
         "a repeated place does not reserve twice"
@@ -1650,8 +1672,8 @@ async fn place_rolls_back_every_reservation_when_one_line_is_insufficient() {
         "insufficient stock on any line fails place"
     );
 
-    let (_, reserved_p1) = stock_levels(&store, &cookie, &w1, &p1).await;
-    let (_, reserved_p2) = stock_levels(&store, &cookie, &w2, &p2).await;
+    let (_, reserved_p1, _) = stock_levels(&store, &cookie, &w1, &p1).await;
+    let (_, reserved_p2, _) = stock_levels(&store, &cookie, &w2, &p2).await;
     assert_eq!(reserved_p1, 0, "the first line's reservation rolled back");
     assert_eq!(reserved_p2, 0);
 
@@ -1822,7 +1844,7 @@ async fn place_rejects_stored_line_with_foreign_warehouse_and_reserves_nothing()
         placed.status, 422,
         "place rejects a stored line on another vendor's warehouse"
     );
-    let (_, reserved) = stock_levels(&store, &cookie, &warehouse_a, &product_a).await;
+    let (_, reserved, _) = stock_levels(&store, &cookie, &warehouse_a, &product_a).await;
     assert_eq!(
         reserved, 0,
         "no reservation remains after the rejected place"
@@ -1860,10 +1882,11 @@ async fn draft_cancel_leaves_stock_unchanged_and_payment_routes_reject_drafts() 
     assert_eq!(cancelled.status, 200);
     let cancelled: Value = serde_json::from_slice(&cancelled.body).expect("json");
     assert_eq!(cancelled["state"], "cancelled");
-    let (on_hand, reserved) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
+    let (on_hand, reserved, available) =
+        stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
     assert_eq!(
-        (on_hand, reserved),
-        (4, 0),
+        (on_hand, reserved, available),
+        (4, 0, 4),
         "draft cancel never touches stock"
     );
 
@@ -1923,8 +1946,8 @@ async fn multi_line_pay_commits_and_cancel_releases_every_line_reservation() {
             .status,
         200
     );
-    assert_eq!(stock_levels(&store, &cookie, &w1, &p1).await, (10, 2));
-    assert_eq!(stock_levels(&store, &cookie, &w2, &p2).await, (10, 1));
+    assert_eq!(stock_levels(&store, &cookie, &w1, &p1).await, (10, 2, 8));
+    assert_eq!(stock_levels(&store, &cookie, &w2, &p2).await, (10, 1, 9));
 
     let paid = oneshot(
         &store,
@@ -1937,10 +1960,10 @@ async fn multi_line_pay_commits_and_cancel_releases_every_line_reservation() {
     assert_eq!(paid.status, 200);
     assert_eq!(
         stock_levels(&store, &cookie, &w1, &p1).await,
-        (8, 0),
+        (8, 0, 8),
         "pay commits every line"
     );
-    assert_eq!(stock_levels(&store, &cookie, &w2, &p2).await, (9, 0));
+    assert_eq!(stock_levels(&store, &cookie, &w2, &p2).await, (9, 0, 9));
 
     let cancel_draft = create_draft(&store, &cookie, vendor, "draft-ml-cancel").await;
     let cancel_id = cancel_draft["id"].as_str().expect("id").to_owned();
@@ -1960,8 +1983,8 @@ async fn multi_line_pay_commits_and_cancel_releases_every_line_reservation() {
             .status,
         200
     );
-    assert_eq!(stock_levels(&store, &cookie, &w1, &p1).await, (8, 3));
-    assert_eq!(stock_levels(&store, &cookie, &w2, &p2).await, (9, 2));
+    assert_eq!(stock_levels(&store, &cookie, &w1, &p1).await, (8, 3, 5));
+    assert_eq!(stock_levels(&store, &cookie, &w2, &p2).await, (9, 2, 7));
 
     let cancelled = oneshot(
         &store,
@@ -1974,10 +1997,10 @@ async fn multi_line_pay_commits_and_cancel_releases_every_line_reservation() {
     assert_eq!(cancelled.status, 200);
     assert_eq!(
         stock_levels(&store, &cookie, &w1, &p1).await,
-        (8, 0),
+        (8, 0, 8),
         "cancel releases every line"
     );
-    assert_eq!(stock_levels(&store, &cookie, &w2, &p2).await, (9, 0));
+    assert_eq!(stock_levels(&store, &cookie, &w2, &p2).await, (9, 0, 9));
 }
 
 #[tokio::test]
@@ -2063,7 +2086,7 @@ async fn place_key_reused_on_another_draft_conflicts_and_reserves_nothing() {
         "a placement key already used by another order conflicts"
     );
 
-    let (_, reserved) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
+    let (_, reserved, _) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
     assert_eq!(reserved, 2, "only the first draft holds stock");
     let fetched: Value = serde_json::from_slice(
         &oneshot(
@@ -3319,5 +3342,200 @@ async fn one_line_order_fulfills_and_replay_does_not_emit_again() {
         fulfilled_event_count(&store, &cookie).await,
         fulfilled_before + 1,
         "replaying the closing key must not append a second order.fulfilled"
+    );
+}
+
+#[tokio::test]
+async fn compatibility_fulfill_closes_remaining_open_lines_and_leaves_stock() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Compat Close Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-CF-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-CF-002", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-compat-close-1",
+        "place-compat-close-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+    let stock_a = stock_levels(&store, &cookie, &warehouse_a, &product_a).await;
+    let stock_b = stock_levels(&store, &cookie, &warehouse_b, &product_b).await;
+    let discount = paid["discount_minor"].clone();
+    let shipping = paid["shipping_minor"].clone();
+    let total = paid["total_minor"].clone();
+
+    let partial = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-PARTIAL",
+        json!([line_a]),
+        "compat-partial",
+    )
+    .await;
+    assert_eq!(partial.status, 200);
+
+    let closed = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfill"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "fulfillment_ref": "MANUAL-COMPAT",
+                "idempotency_key": "compat-close-1"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        closed.status, 200,
+        "compatibility fulfill closes remaining open lines"
+    );
+    let completed: Value = serde_json::from_slice(&closed.body).expect("compat json");
+    assert_eq!(completed["state"], "fulfilled");
+    assert_eq!(completed["fulfillment_ref"], "MANUAL-COMPAT");
+    assert_eq!(completed["discount_minor"], discount);
+    assert_eq!(completed["shipping_minor"], shipping);
+    assert_eq!(completed["total_minor"], total);
+
+    let fetched = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(fetched["state"], "fulfilled");
+    assert_eq!(
+        line_by_warehouse(&fetched, &warehouse_a)["fulfillment_state"],
+        "fulfilled"
+    );
+    assert_eq!(
+        line_by_warehouse(&fetched, &warehouse_b)["fulfillment_state"],
+        "fulfilled"
+    );
+    assert_eq!(
+        line_by_warehouse(&fetched, &warehouse_b)["fulfillment_ref"],
+        "MANUAL-COMPAT"
+    );
+    assert_eq!(
+        stock_levels(&store, &cookie, &warehouse_a, &product_a).await,
+        stock_a
+    );
+    assert_eq!(
+        stock_levels(&store, &cookie, &warehouse_b, &product_b).await,
+        stock_b
+    );
+
+    let retry = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfill"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "fulfillment_ref": "MANUAL-COMPAT",
+                "idempotency_key": "compat-close-1"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(retry.status, 200, "the stored fulfill key must replay");
+}
+
+#[tokio::test]
+async fn warehouse_staff_compatibility_fulfill_only_when_every_open_line_is_bound() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Compat Warehouse Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-CW-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-CW-002", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-compat-wh-1",
+        "place-compat-wh-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_b = line_by_warehouse(&paid, &warehouse_b)["id"]
+        .as_str()
+        .expect("line b")
+        .to_owned();
+    let staff_a = warehouse_staff_cookie(
+        &store,
+        &cookie,
+        &warehouse_a,
+        &["order.write", "order.read"],
+    )
+    .await;
+
+    let blocked = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfill"),
+        Some(&staff_a),
+        Some(&json!({ "fulfillment_ref": "MANUAL-WH-BLOCK" }).to_string()),
+    )
+    .await;
+    assert_eq!(
+        blocked.status, 403,
+        "warehouse staff cannot close a line outside their binding"
+    );
+    let after_block = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(after_block["state"], "paid");
+    assert_eq!(
+        line_by_warehouse(&after_block, &warehouse_a)["fulfillment_state"],
+        "open"
+    );
+    assert_eq!(
+        line_by_warehouse(&after_block, &warehouse_b)["fulfillment_state"],
+        "open"
+    );
+
+    let other = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-WH-B",
+        json!([line_b]),
+        "compat-wh-other",
+    )
+    .await;
+    assert_eq!(other.status, 200);
+
+    let allowed = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfill"),
+        Some(&staff_a),
+        Some(&json!({ "fulfillment_ref": "MANUAL-WH-A" }).to_string()),
+    )
+    .await;
+    assert_eq!(
+        allowed.status, 200,
+        "warehouse staff may close the remaining bound line"
+    );
+    let fetched = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(fetched["state"], "fulfilled");
+    assert_eq!(fetched["fulfillment_ref"], "MANUAL-WH-A");
+    assert_eq!(
+        line_by_warehouse(&fetched, &warehouse_a)["fulfillment_state"],
+        "fulfilled"
+    );
+    assert_eq!(
+        line_by_warehouse(&fetched, &warehouse_b)["fulfillment_state"],
+        "fulfilled"
     );
 }
