@@ -224,3 +224,271 @@ async fn list_active() {
     let staff = oneshot(&store, "GET", "/v1/products", None, None).await;
     assert_eq!(staff.status, 401);
 }
+
+async fn insert_product(
+    store: &storage_postgres::PgStore,
+    id: Uuid,
+    vendor_id: Uuid,
+    sku: &str,
+    title: &str,
+    active: bool,
+) {
+    let mut tx = storage_contract::StoragePort::begin(store)
+        .await
+        .expect("begin");
+    <storage_postgres::PgTx as storage_contract::CatalogInventoryPort>::create_product(
+        &mut tx,
+        &storage_contract::ProductRow {
+            id,
+            vendor_id,
+            sku: sku.to_owned(),
+            title: title.to_owned(),
+            currency: "USD".to_owned(),
+            price_minor: 1100,
+            active,
+        },
+    )
+    .await
+    .expect("insert product");
+    storage_contract::StorageTx::commit(tx)
+        .await
+        .expect("commit product");
+}
+
+async fn insert_variant(
+    store: &storage_postgres::PgStore,
+    id: Uuid,
+    product_id: Uuid,
+    sku: &str,
+    size: &str,
+    color: &str,
+    active: bool,
+) {
+    let mut tx = storage_contract::StoragePort::begin(store)
+        .await
+        .expect("begin");
+    <storage_postgres::PgTx as storage_contract::CatalogInventoryPort>::create_product_variants(
+        &mut tx,
+        &[storage_contract::ProductVariantRow {
+            id,
+            product_id,
+            sku: sku.to_owned(),
+            size: size.to_owned(),
+            color: color.to_owned(),
+            price_minor: None,
+            active,
+        }],
+    )
+    .await
+    .expect("insert variant");
+    storage_contract::StorageTx::commit(tx)
+        .await
+        .expect("commit variant");
+}
+
+async fn public_list(store: &storage_postgres::PgStore) -> Vec<Value> {
+    let listed = oneshot(store, "GET", "/v1/store/products", None, None).await;
+    assert_eq!(listed.status, 200);
+    let rows: Value = serde_json::from_slice(&listed.body).expect("public list json");
+    rows.as_array().expect("public product array").clone()
+}
+
+#[tokio::test]
+async fn list_same_title_orders_by_id() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.read", "catalog.write"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Twin Stall").await;
+    let smaller = Uuid::parse_str("00000000-0000-7000-8000-000000000011").expect("smaller id");
+    let larger = Uuid::parse_str("00000000-0000-7000-8000-000000000012").expect("larger id");
+    insert_product(
+        &store,
+        larger,
+        vendor,
+        "SKU-FAKE-TWIN-B",
+        "Fake Twin Title",
+        true,
+    )
+    .await;
+    insert_product(
+        &store,
+        smaller,
+        vendor,
+        "SKU-FAKE-TWIN-A",
+        "Fake Twin Title",
+        true,
+    )
+    .await;
+
+    let products = public_list(&store).await;
+    assert_eq!(products.len(), 2, "same title stays two rows");
+    assert_eq!(products[0]["id"], smaller.to_string());
+    assert_eq!(products[1]["id"], larger.to_string());
+    assert_eq!(products[0]["title"], "Fake Twin Title");
+    assert_eq!(products[1]["title"], "Fake Twin Title");
+}
+
+#[tokio::test]
+async fn list_orders_by_title_then_id() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.read", "catalog.write"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Order Stall").await;
+    let zulu_id = Uuid::parse_str("00000000-0000-7000-8000-000000000021").expect("zulu id");
+    let alpha_id = Uuid::parse_str("00000000-0000-7000-8000-000000000022").expect("alpha id");
+    insert_product(&store, zulu_id, vendor, "SKU-FAKE-ZULU", "Zulu Fake", true).await;
+    insert_product(
+        &store,
+        alpha_id,
+        vendor,
+        "SKU-FAKE-ALPHA",
+        "Alpha Fake",
+        true,
+    )
+    .await;
+
+    let products = public_list(&store).await;
+    let titles: Vec<&str> = products
+        .iter()
+        .map(|row| row["title"].as_str().expect("title"))
+        .collect();
+    assert_eq!(titles, vec!["Alpha Fake", "Zulu Fake"]);
+}
+
+#[tokio::test]
+async fn list_empty_when_no_active_product() {
+    let (store, _schema) = migrated_store().await;
+    let products = public_list(&store).await;
+    assert!(products.is_empty());
+}
+
+#[tokio::test]
+async fn list_omits_inactive_variant_and_keeps_empty_variants() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.read", "catalog.write"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Variant Stall").await;
+
+    let empty_id = Uuid::parse_str("00000000-0000-7000-8000-000000000031").expect("empty id");
+    insert_product(
+        &store,
+        empty_id,
+        vendor,
+        "SKU-FAKE-EMPTY-VAR",
+        "Fake Empty Variants",
+        true,
+    )
+    .await;
+    insert_variant(
+        &store,
+        Uuid::parse_str("00000000-0000-7000-8000-000000000041").expect("hidden only"),
+        empty_id,
+        "SKU-FAKE-EMPTY-VAR-M",
+        "M",
+        "Gray",
+        false,
+    )
+    .await;
+
+    let mixed_id = Uuid::parse_str("00000000-0000-7000-8000-000000000032").expect("mixed id");
+    insert_product(
+        &store,
+        mixed_id,
+        vendor,
+        "SKU-FAKE-MIXED-VAR",
+        "Fake Mixed Variants",
+        true,
+    )
+    .await;
+    let later_active =
+        Uuid::parse_str("00000000-0000-7000-8000-000000000052").expect("later active");
+    let earlier_active =
+        Uuid::parse_str("00000000-0000-7000-8000-000000000051").expect("earlier active");
+    insert_variant(
+        &store,
+        later_active,
+        mixed_id,
+        "SKU-FAKE-MIXED-VAR-L",
+        "L",
+        "Navy",
+        true,
+    )
+    .await;
+    insert_variant(
+        &store,
+        earlier_active,
+        mixed_id,
+        "SKU-FAKE-MIXED-VAR-S",
+        "S",
+        "Navy",
+        true,
+    )
+    .await;
+    insert_variant(
+        &store,
+        Uuid::parse_str("00000000-0000-7000-8000-000000000053").expect("hidden mixed"),
+        mixed_id,
+        "SKU-FAKE-MIXED-VAR-M",
+        "M",
+        "Navy",
+        false,
+    )
+    .await;
+
+    let products = public_list(&store).await;
+    let empty = products
+        .iter()
+        .find(|row| row["id"] == empty_id.to_string())
+        .expect("active product with no active variant");
+    assert_eq!(empty["variants"], json!([]));
+
+    let mixed = products
+        .iter()
+        .find(|row| row["id"] == mixed_id.to_string())
+        .expect("mixed variants");
+    let variant_ids: Vec<&str> = mixed["variants"]
+        .as_array()
+        .expect("variants")
+        .iter()
+        .map(|row| row["id"].as_str().expect("variant id"))
+        .collect();
+    assert_eq!(
+        variant_ids,
+        vec![
+            earlier_active.to_string().as_str(),
+            later_active.to_string().as_str()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn list_has_no_media_field() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.read", "catalog.write"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Media Stall").await;
+    let created = oneshot(
+        &store,
+        "POST",
+        "/v1/products",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor,
+                "sku": "SKU-FAKE-MEDIA-001",
+                "title": "Fake Media Shirt",
+                "currency": "USD",
+                "price_minor": 1400
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let products = public_list(&store).await;
+    assert_eq!(products.len(), 1);
+    assert!(
+        products[0]
+            .as_object()
+            .expect("product")
+            .get("media")
+            .is_none(),
+        "public product has no media key"
+    );
+}
