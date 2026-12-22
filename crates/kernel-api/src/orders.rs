@@ -8,8 +8,8 @@ use kernel::{Permission, ResourceRef};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use storage_contract::{
-    AuditEvent, CatalogInventoryPort, OrderOutboxPort, OrderRow, OrderTransition, OutboxEventRow,
-    ReserveOutcome, StockReservationRow, StoragePort, StorageTx,
+    AuditEvent, CatalogInventoryPort, OrderLineRow, OrderOutboxPort, OrderRow, OrderTransition,
+    OutboxEventRow, ReserveOutcome, StockReservationRow, StoragePort, StorageTx,
 };
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -17,12 +17,12 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::catalog::{ORDER_RESERVATION_TTL_SECONDS, authenticate_session, authorize_user};
 
-fn error_response(status: StatusCode, message: &str) -> Response {
+pub(crate) fn error_response(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
 /// Default manual tax rate in basis points (10.00%).
-const DEFAULT_TAX_BPS: i64 = 1000;
+pub(crate) const DEFAULT_TAX_BPS: i64 = 1000;
 
 /// Request payload for `POST /v1/orders`.
 #[derive(Debug, Deserialize)]
@@ -72,19 +72,64 @@ pub struct AuditQuery {
 pub struct OrderResponse {
     pub id: Uuid,
     pub vendor_id: Uuid,
-    pub warehouse_id: Uuid,
-    pub product_id: Uuid,
-    pub quantity: i64,
+    /// Legacy one-line projection; `null` for multi-line orders and drafts.
+    pub warehouse_id: Option<Uuid>,
+    /// Legacy one-line projection; `null` for multi-line orders and drafts.
+    pub product_id: Option<Uuid>,
+    /// Legacy one-line projection; `null` for multi-line orders and drafts.
+    pub quantity: Option<i64>,
     pub currency: String,
     pub subtotal_minor: i64,
     pub tax_minor: i64,
     pub tax_lines: Value,
     pub total_minor: i64,
-    pub reservation_id: Uuid,
+    /// Legacy one-line projection; `null` when no single reservation is held.
+    pub reservation_id: Option<Uuid>,
     pub state: String,
     pub payment_ref: Option<String>,
     pub fulfillment_ref: Option<String>,
     pub idempotency_key: String,
+    /// Manual tax rate in basis points, fixed when the order is created.
+    pub tax_bps: i32,
+    /// Order lines. Present on create and get responses; omitted elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines: Option<Vec<OrderLineResponse>>,
+}
+
+impl OrderResponse {
+    /// Attaches the order's lines to this response.
+    pub(crate) fn with_lines(mut self, lines: Vec<OrderLineRow>) -> Self {
+        self.lines = Some(lines.into_iter().map(OrderLineResponse::from).collect());
+        self
+    }
+}
+
+/// Order line JSON DTO.
+#[derive(Debug, Serialize)]
+pub struct OrderLineResponse {
+    pub id: Uuid,
+    pub product_id: Uuid,
+    pub variant_id: Option<Uuid>,
+    pub warehouse_id: Uuid,
+    pub quantity: i64,
+    pub unit_price_minor: i64,
+    pub line_subtotal_minor: i64,
+    pub reservation_id: Option<Uuid>,
+}
+
+impl From<OrderLineRow> for OrderLineResponse {
+    fn from(r: OrderLineRow) -> Self {
+        Self {
+            id: r.id,
+            product_id: r.product_id,
+            variant_id: r.variant_id,
+            warehouse_id: r.warehouse_id,
+            quantity: r.quantity,
+            unit_price_minor: r.unit_price_minor,
+            line_subtotal_minor: r.line_subtotal_minor,
+            reservation_id: r.reservation_id,
+        }
+    }
 }
 
 impl From<OrderRow> for OrderResponse {
@@ -105,6 +150,8 @@ impl From<OrderRow> for OrderResponse {
             payment_ref: r.payment_ref,
             fulfillment_ref: r.fulfillment_ref,
             idempotency_key: r.idempotency_key,
+            tax_bps: r.tax_bps,
+            lines: None,
         }
     }
 }
@@ -126,7 +173,7 @@ pub struct AuditRecordResponse {
     pub subject: String,
 }
 
-fn compute_manual_tax_lines(subtotal_minor: i64, tax_bps: i64) -> (i64, Value) {
+pub(crate) fn compute_manual_tax_lines(subtotal_minor: i64, tax_bps: i64) -> (i64, Value) {
     let tax_minor = subtotal_minor.saturating_mul(tax_bps) / 10_000;
     let lines = if tax_bps > 0 {
         json!([
@@ -143,7 +190,7 @@ fn compute_manual_tax_lines(subtotal_minor: i64, tax_bps: i64) -> (i64, Value) {
     (tax_minor, lines)
 }
 
-fn validate_non_empty<'a>(value: &'a str, field: &str) -> Result<&'a str, Response> {
+pub(crate) fn validate_non_empty<'a>(value: &'a str, field: &str) -> Result<&'a str, Response> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(error_response(
@@ -214,8 +261,19 @@ pub async fn create_order_route(
             let _ = tx.rollback().await;
             return r;
         }
+        let existing_lines = match tx.list_order_lines(existing.id).await {
+            Ok(lines) => lines,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
+        };
         let _ = tx.commit().await;
-        return (StatusCode::OK, Json(OrderResponse::from(existing))).into_response();
+        return (
+            StatusCode::OK,
+            Json(OrderResponse::from(existing).with_lines(existing_lines)),
+        )
+            .into_response();
     }
 
     let products = match tx.list_products().await {
@@ -230,7 +288,8 @@ pub async fn create_order_route(
         return error_response(StatusCode::NOT_FOUND, "product not found");
     };
 
-    let subtotal_minor = product.price_minor.saturating_mul(req.quantity);
+    let unit_price_minor = product.price_minor;
+    let subtotal_minor = unit_price_minor.saturating_mul(req.quantity);
     let (tax_minor, tax_lines) = compute_manual_tax_lines(subtotal_minor, tax_bps);
     let total_minor = subtotal_minor.saturating_add(tax_minor);
 
@@ -258,18 +317,21 @@ pub async fn create_order_route(
     };
 
     let order_id = Uuid::now_v7();
+    // The range was validated above, so this conversion cannot truncate. If it
+    // ever failed, the database tax_bps range check would reject the insert.
+    let stored_tax_bps = i32::try_from(tax_bps).unwrap_or(i32::MAX);
     let order_row = OrderRow {
         id: order_id,
         vendor_id: req.vendor_id,
-        warehouse_id: req.warehouse_id,
-        product_id: req.product_id,
-        quantity: req.quantity,
+        warehouse_id: Some(req.warehouse_id),
+        product_id: Some(req.product_id),
+        quantity: Some(req.quantity),
         currency: product.currency,
         subtotal_minor,
         tax_minor,
         tax_lines,
         total_minor,
-        reservation_id: reserved_id,
+        reservation_id: Some(reserved_id),
         state: "pending".to_owned(),
         payment_ref: None,
         fulfillment_ref: None,
@@ -277,6 +339,8 @@ pub async fn create_order_route(
         authorize_idempotency_key: None,
         pay_idempotency_key: None,
         fulfill_idempotency_key: None,
+        tax_bps: stored_tax_bps,
+        place_idempotency_key: None,
     };
 
     let created = match tx.create_order(&order_row).await {
@@ -286,6 +350,23 @@ pub async fn create_order_route(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
+
+    // The compatibility path writes exactly one line that matches the order scalars and reservation.
+    let line = OrderLineRow {
+        id: Uuid::now_v7(),
+        order_id: created.id,
+        product_id: req.product_id,
+        variant_id: None,
+        warehouse_id: req.warehouse_id,
+        quantity: req.quantity,
+        unit_price_minor,
+        line_subtotal_minor: subtotal_minor,
+        reservation_id: Some(reserved_id),
+    };
+    if let Err(e) = tx.insert_order_line(&line).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
 
     let event = OutboxEventRow {
         id: Uuid::now_v7(),
@@ -319,7 +400,11 @@ pub async fn create_order_route(
     if let Err(e) = tx.commit().await {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
-    (StatusCode::CREATED, Json(OrderResponse::from(created))).into_response()
+    (
+        StatusCode::CREATED,
+        Json(OrderResponse::from(created).with_lines(vec![line])),
+    )
+        .into_response()
 }
 
 /// `GET /v1/orders` — lists orders.
@@ -390,8 +475,19 @@ pub async fn get_order_route(
         let _ = tx.rollback().await;
         return r;
     }
+    let lines = match tx.list_order_lines(row.id).await {
+        Ok(lines) => lines,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
     let _ = tx.commit().await;
-    (StatusCode::OK, Json(OrderResponse::from(row))).into_response()
+    (
+        StatusCode::OK,
+        Json(OrderResponse::from(row).with_lines(lines)),
+    )
+        .into_response()
 }
 
 /// `POST /v1/orders/{id}/authorize` — authorizes manual payment (`pending -> authorized`), separate from capture.
@@ -622,9 +718,18 @@ async fn capture_or_pay_inner(
         }
     };
 
-    if let Err(e) = tx.commit_reservation(updated.reservation_id).await {
-        let _ = tx.rollback().await;
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    let lines = match tx.list_order_lines(updated.id).await {
+        Ok(lines) => lines,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    for reservation_id in lines.iter().filter_map(|line| line.reservation_id) {
+        if let Err(e) = tx.commit_reservation(reservation_id).await {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
     }
 
     let event = OutboxEventRow {
@@ -851,9 +956,18 @@ pub async fn cancel_order_route(
         }
     };
 
-    if let Err(e) = tx.release_reservation(updated.reservation_id).await {
-        let _ = tx.rollback().await;
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    let lines = match tx.list_order_lines(updated.id).await {
+        Ok(lines) => lines,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    for reservation_id in lines.iter().filter_map(|line| line.reservation_id) {
+        if let Err(e) = tx.release_reservation(reservation_id).await {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
     }
 
     let event = OutboxEventRow {

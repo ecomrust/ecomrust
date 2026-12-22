@@ -13,6 +13,7 @@ pub struct Config {
     database_url: Redacted,
     session_cookie_secure: bool,
     bootstrap_token: Option<String>,
+    media_dir: Option<std::path::PathBuf>,
 }
 
 impl Config {
@@ -32,6 +33,7 @@ impl Config {
             database_url: Redacted::new(raw),
             session_cookie_secure: tls_from_env(),
             bootstrap_token: bootstrap_token_from_env(),
+            media_dir: media_dir_from_env(),
         })
     }
 
@@ -49,6 +51,7 @@ impl Config {
             database_url: Redacted::new(raw),
             session_cookie_secure: false,
             bootstrap_token: None,
+            media_dir: None,
         })
     }
 
@@ -72,6 +75,19 @@ impl Config {
     pub fn bootstrap_token(&self) -> Option<&str> {
         self.bootstrap_token.as_deref()
     }
+
+    /// Product media directory from `ECOMRUST_MEDIA_DIR`, when configured.
+    #[must_use]
+    pub fn media_dir(&self) -> Option<&std::path::Path> {
+        self.media_dir.as_deref()
+    }
+}
+
+/// Product media directory from `ECOMRUST_MEDIA_DIR`. Unset or empty means disabled.
+fn media_dir_from_env() -> Option<std::path::PathBuf> {
+    std::env::var_os("ECOMRUST_MEDIA_DIR")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 fn bootstrap_token_from_env() -> Option<String> {

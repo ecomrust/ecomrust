@@ -15,7 +15,9 @@ pub use catalog::{
     DEFAULT_RESERVATION_TTL_SECONDS, MAX_RESERVATION_TTL_SECONDS, sweep_expired_reservations,
 };
 mod config;
+mod drafts;
 mod health;
+mod media;
 mod openapi;
 mod orders;
 mod plugins;
@@ -77,6 +79,18 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/products/{id}", get(catalog::get_product_route))
         .route(
+            "/v1/products/{id}/media",
+            post(media::attach_media_route).get(media::list_media_route),
+        )
+        .route(
+            "/v1/products/{id}/media/{media_id}",
+            get(media::get_media_route),
+        )
+        .route(
+            "/v1/products/{id}/media/{media_id}/content",
+            get(media::get_media_content_route),
+        )
+        .route(
             "/v1/products/{id}/variants",
             get(catalog::list_product_variants_route),
         )
@@ -100,6 +114,19 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/orders",
             post(orders::create_order_route).get(orders::list_orders_route),
+        )
+        .route("/v1/order-drafts", post(drafts::create_draft_route))
+        .route(
+            "/v1/order-drafts/{id}",
+            get(drafts::get_draft_route).put(drafts::replace_draft_route),
+        )
+        .route(
+            "/v1/order-drafts/{id}/place",
+            post(drafts::place_draft_route),
+        )
+        .route(
+            "/v1/order-drafts/{id}/cancel",
+            post(drafts::cancel_draft_route),
         )
         .route("/v1/orders/{id}", get(orders::get_order_route))
         .route(
@@ -146,7 +173,8 @@ pub async fn build_app(config: &Config) -> Result<Router, anyhow::Error> {
     Ok(router(
         AppState::new(store)
             .with_secure_session_cookie(config.session_cookie_secure())
-            .with_bootstrap_token(config.bootstrap_token().map(str::to_owned)),
+            .with_bootstrap_token(config.bootstrap_token().map(str::to_owned))
+            .with_media_dir(config.media_dir().map(std::path::Path::to_path_buf)),
     ))
 }
 

@@ -195,7 +195,7 @@ fn is_valid_iso_currency(raw: &str) -> bool {
     trimmed.len() == 3 && trimmed.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-fn map_write_error(context: &'static str, err: &PersistError) -> Response {
+pub(crate) fn map_write_error(context: &'static str, err: &PersistError) -> Response {
     match err {
         PersistError::Conflict { .. } => StatusCode::CONFLICT.into_response(),
         _ => {

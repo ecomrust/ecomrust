@@ -773,3 +773,1367 @@ async fn order_vendor_rbac_and_input_validation() {
         403
     );
 }
+
+/// Creates a fake product, a fake warehouse, and inventory for one test schema.
+/// Returns `(product_id, warehouse_id)` as strings, the shape the JSON uses.
+async fn seed_catalog(
+    store: &storage_postgres::PgStore,
+    cookie: &str,
+    vendor_id: Uuid,
+    sku: &str,
+    on_hand: i64,
+) -> (String, String) {
+    let prod: Value = serde_json::from_slice(
+        &oneshot(
+            store,
+            "POST",
+            "/v1/products",
+            Some(cookie),
+            Some(
+                &json!({
+                    "vendor_id": vendor_id,
+                    "sku": sku,
+                    "title": "Fake line product",
+                    "currency": "USD",
+                    "price_minor": 1000
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    let product_id = prod["id"].as_str().expect("product_id").to_owned();
+
+    let wh: Value = serde_json::from_slice(
+        &oneshot(
+            store,
+            "POST",
+            "/v1/catalog/warehouses",
+            Some(cookie),
+            Some(
+                &json!({
+                    "vendor_id": vendor_id,
+                    "code": format!("WH-{sku}"),
+                    "name": "Fake line warehouse"
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    let warehouse_id = wh["id"].as_str().expect("warehouse_id").to_owned();
+
+    let inv_uri = format!("/v1/inventory/{warehouse_id}/{product_id}");
+    assert_eq!(
+        oneshot(
+            store,
+            "PUT",
+            &inv_uri,
+            Some(cookie),
+            Some(&json!({ "on_hand": on_hand }).to_string()),
+        )
+        .await
+        .status,
+        200
+    );
+    (product_id, warehouse_id)
+}
+
+#[tokio::test]
+async fn compat_create_persists_one_order_line_and_returns_it() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(
+        &store,
+        &[
+            "catalog.read",
+            "catalog.write",
+            "inventory.manage",
+            "order.read",
+            "order.write",
+        ],
+    )
+    .await;
+    let vendor_id = Uuid::now_v7();
+    let (product_id, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor_id, "SKU-LINE-001", 10).await;
+
+    let create = oneshot(
+        &store,
+        "POST",
+        "/v1/orders",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "warehouse_id": warehouse_id,
+                "product_id": product_id,
+                "quantity": 2,
+                "idempotency_key": "line-idem-1"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(create.status, 201);
+    let order: Value = serde_json::from_slice(&create.body).expect("json");
+    let order_id_text = order["id"].as_str().expect("order_id").to_owned();
+    assert_eq!(order["state"], "pending");
+    assert_eq!(order["warehouse_id"], warehouse_id.as_str());
+    assert_eq!(order["product_id"], product_id.as_str());
+    assert_eq!(order["quantity"], 2);
+    let reservation_text = order["reservation_id"].as_str().expect("reservation_id");
+
+    // The create response carries the single line that was written with the order.
+    let created_lines = order["lines"].as_array().expect("create lines");
+    assert_eq!(created_lines.len(), 1);
+    assert_eq!(created_lines[0]["product_id"], product_id.as_str());
+    assert_eq!(created_lines[0]["warehouse_id"], warehouse_id.as_str());
+    assert_eq!(created_lines[0]["quantity"], 2);
+    assert_eq!(created_lines[0]["unit_price_minor"], 1000);
+    assert_eq!(created_lines[0]["line_subtotal_minor"], 2000);
+    assert_eq!(created_lines[0]["reservation_id"], reservation_text);
+
+    // GET returns the same line and keeps the one-line scalars populated.
+    let get = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/orders/{order_id_text}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(get.status, 200);
+    let fetched: Value = serde_json::from_slice(&get.body).expect("json");
+    assert_eq!(fetched["quantity"], 2);
+    assert_eq!(fetched["warehouse_id"], warehouse_id.as_str());
+    assert_eq!(fetched["product_id"], product_id.as_str());
+    assert_eq!(fetched["reservation_id"], reservation_text);
+    let fetched_lines = fetched["lines"].as_array().expect("get lines");
+    assert_eq!(
+        fetched_lines.len(),
+        1,
+        "one-line order must expose exactly one line"
+    );
+    assert_eq!(fetched_lines[0]["reservation_id"], reservation_text);
+
+    // Storage holds exactly one row for the order.
+    let order_uuid: Uuid = order_id_text.parse().expect("uuid");
+    let mut tx = storage_contract::StoragePort::begin(&store)
+        .await
+        .expect("begin");
+    let stored = <storage_postgres::PgTx as storage_contract::OrderOutboxPort>::list_order_lines(
+        &mut tx, order_uuid,
+    )
+    .await
+    .expect("list lines");
+    assert_eq!(
+        stored.len(),
+        1,
+        "compatibility create must write exactly one line"
+    );
+    assert_eq!(stored[0].quantity, 2);
+    assert_eq!(stored[0].line_subtotal_minor, 2000);
+    storage_contract::StorageTx::rollback(tx)
+        .await
+        .expect("rollback");
+}
+
+#[tokio::test]
+async fn compat_pay_commits_and_cancel_releases_only_their_own_line_reservation() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(
+        &store,
+        &[
+            "catalog.read",
+            "catalog.write",
+            "inventory.manage",
+            "order.read",
+            "order.write",
+        ],
+    )
+    .await;
+    let vendor_id = Uuid::now_v7();
+    let (product_id, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor_id, "SKU-LINE-002", 10).await;
+    let inv_uri = format!("/v1/inventory/{warehouse_id}/{product_id}");
+
+    let place = |key: &'static str, quantity: i64| {
+        json!({
+            "vendor_id": vendor_id,
+            "warehouse_id": warehouse_id,
+            "product_id": product_id,
+            "quantity": quantity,
+            "idempotency_key": key
+        })
+        .to_string()
+    };
+
+    let first = oneshot(
+        &store,
+        "POST",
+        "/v1/orders",
+        Some(&cookie),
+        Some(&place("line-pay-a", 2)),
+    )
+    .await;
+    assert_eq!(first.status, 201);
+    let first: Value = serde_json::from_slice(&first.body).expect("json");
+    let first_id = first["id"].as_str().expect("first id").to_owned();
+
+    let second = oneshot(
+        &store,
+        "POST",
+        "/v1/orders",
+        Some(&cookie),
+        Some(&place("line-cancel-b", 3)),
+    )
+    .await;
+    assert_eq!(second.status, 201);
+    let second: Value = serde_json::from_slice(&second.body).expect("json");
+    let second_id = second["id"].as_str().expect("second id").to_owned();
+
+    let reserved_both: Value = serde_json::from_slice(
+        &oneshot(&store, "GET", &inv_uri, Some(&cookie), None)
+            .await
+            .body,
+    )
+    .expect("json");
+    assert_eq!(
+        reserved_both["reserved"], 5,
+        "both orders hold their line reservation"
+    );
+
+    let paid = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{first_id}/pay"),
+        Some(&cookie),
+        Some(&json!({"payment_ref": "pay-line-a"}).to_string()),
+    )
+    .await;
+    assert_eq!(paid.status, 200);
+
+    let after_pay: Value = serde_json::from_slice(
+        &oneshot(&store, "GET", &inv_uri, Some(&cookie), None)
+            .await
+            .body,
+    )
+    .expect("json");
+    assert_eq!(after_pay["on_hand"], 8, "pay deducts only the paid line");
+    assert_eq!(
+        after_pay["reserved"], 3,
+        "pay leaves the other reservation held"
+    );
+
+    let cancelled = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{second_id}/cancel"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(cancelled.status, 200);
+
+    let after_cancel: Value = serde_json::from_slice(
+        &oneshot(&store, "GET", &inv_uri, Some(&cookie), None)
+            .await
+            .body,
+    )
+    .expect("json");
+    assert_eq!(after_cancel["on_hand"], 8, "cancel never touches on_hand");
+    assert_eq!(
+        after_cancel["reserved"], 0,
+        "cancel releases only the cancelled line"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Draft orders: create, replace, place, cancel
+// ---------------------------------------------------------------------------
+
+const DRAFT_PERMISSIONS: &[&str] = &[
+    "catalog.read",
+    "catalog.write",
+    "inventory.manage",
+    "order.read",
+    "order.write",
+    "vendor.create",
+    "vendor_employee.create",
+];
+
+/// Creates a vendor through HQ and returns its id.
+async fn create_vendor(store: &storage_postgres::PgStore, hq: &str, name: &str) -> Uuid {
+    let created: Value = serde_json::from_slice(
+        &oneshot(
+            store,
+            "POST",
+            "/v1/vendors",
+            Some(hq),
+            Some(&json!({"name": name}).to_string()),
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    created["id"]
+        .as_str()
+        .expect("vendor id")
+        .parse()
+        .expect("uuid")
+}
+
+/// Creates a vendor-scoped staff member through HQ and returns a session cookie.
+async fn vendor_staff_cookie(
+    store: &storage_postgres::PgStore,
+    hq: &str,
+    vendor_id: Uuid,
+    permissions: &[&str],
+) -> String {
+    let address = format!("vs-ord-{}@example.test", Uuid::now_v7().simple());
+    let created = oneshot(
+        store,
+        "POST",
+        &format!("/v1/vendors/{vendor_id}/employees"),
+        Some(hq),
+        Some(
+            &json!({
+                "email": address,
+                "password": PASSWORD,
+                "scope": "vendor",
+                "permissions": permissions,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, 201, "vendor staff must be created");
+    let login = oneshot(
+        store,
+        "POST",
+        "/v1/session",
+        None,
+        Some(&json!({"email": address, "password": PASSWORD}).to_string()),
+    )
+    .await;
+    assert_eq!(login.status, 204);
+    session_cookie(login.set_cookie.as_deref().expect("cookie"))
+}
+
+/// Reads `(on_hand, reserved)` for one warehouse and product.
+async fn stock_levels(
+    store: &storage_postgres::PgStore,
+    cookie: &str,
+    warehouse_id: &str,
+    product_id: &str,
+) -> (i64, i64) {
+    let level: Value = serde_json::from_slice(
+        &oneshot(
+            store,
+            "GET",
+            &format!("/v1/inventory/{warehouse_id}/{product_id}"),
+            Some(cookie),
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    (
+        level["on_hand"].as_i64().expect("on_hand"),
+        level["reserved"].as_i64().expect("reserved"),
+    )
+}
+
+async fn create_draft(
+    store: &storage_postgres::PgStore,
+    cookie: &str,
+    vendor_id: Uuid,
+    key: &str,
+) -> Value {
+    let created = oneshot(
+        store,
+        "POST",
+        "/v1/order-drafts",
+        Some(cookie),
+        Some(&json!({"vendor_id": vendor_id, "idempotency_key": key}).to_string()),
+    )
+    .await;
+    assert_eq!(created.status, 201, "draft create must succeed");
+    serde_json::from_slice(&created.body).expect("json")
+}
+
+async fn put_lines(
+    store: &storage_postgres::PgStore,
+    cookie: &str,
+    draft_id: &str,
+    lines: Value,
+) -> common::Call {
+    oneshot(
+        store,
+        "PUT",
+        &format!("/v1/order-drafts/{draft_id}"),
+        Some(cookie),
+        Some(&json!({ "lines": lines }).to_string()),
+    )
+    .await
+}
+
+async fn place_draft(
+    store: &storage_postgres::PgStore,
+    cookie: &str,
+    draft_id: &str,
+    key: &str,
+) -> common::Call {
+    oneshot(
+        store,
+        "POST",
+        &format!("/v1/order-drafts/{draft_id}/place"),
+        Some(cookie),
+        Some(&json!({ "idempotency_key": key }).to_string()),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn draft_create_is_idempotent_defaults_tax_and_reserves_nothing() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Draft Vendor").await;
+    let (product_id, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor, "SKU-DRAFT-001", 5).await;
+
+    let first = create_draft(&store, &cookie, vendor, "draft-key-1").await;
+    assert_eq!(first["state"], "draft");
+    assert_eq!(first["tax_bps"], 1000, "tax_bps defaults to 1000 at create");
+    assert_eq!(first["lines"], json!([]));
+
+    let retry = oneshot(
+        &store,
+        "POST",
+        "/v1/order-drafts",
+        Some(&cookie),
+        Some(&json!({"vendor_id": vendor, "idempotency_key": "draft-key-1"}).to_string()),
+    )
+    .await;
+    assert_eq!(
+        retry.status, 200,
+        "a repeated key returns the existing draft"
+    );
+    let retried: Value = serde_json::from_slice(&retry.body).expect("json");
+    assert_eq!(retried["id"], first["id"]);
+
+    let race_body = json!({"vendor_id": vendor, "idempotency_key": "draft-race-1"}).to_string();
+    let (left, right) = tokio::join!(
+        oneshot(
+            &store,
+            "POST",
+            "/v1/order-drafts",
+            Some(&cookie),
+            Some(&race_body)
+        ),
+        oneshot(
+            &store,
+            "POST",
+            "/v1/order-drafts",
+            Some(&cookie),
+            Some(&race_body)
+        ),
+    );
+    let mut statuses = [left.status, right.status];
+    statuses.sort_unstable();
+    assert_eq!(
+        statuses,
+        [200, 201],
+        "one create wins and the other returns the same draft"
+    );
+    let left: Value = serde_json::from_slice(&left.body).expect("json");
+    let right: Value = serde_json::from_slice(&right.body).expect("json");
+    assert_eq!(
+        left["id"], right["id"],
+        "concurrent creates leave one draft"
+    );
+
+    let explicit: Value = serde_json::from_slice(
+        &oneshot(
+            &store,
+            "POST",
+            "/v1/order-drafts",
+            Some(&cookie),
+            Some(
+                &json!({"vendor_id": vendor, "idempotency_key": "draft-key-2", "tax_bps": 500})
+                    .to_string(),
+            ),
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    assert_eq!(explicit["tax_bps"], 500);
+
+    let (_, reserved) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
+    assert_eq!(reserved, 0, "draft create must not reserve stock");
+}
+
+#[tokio::test]
+async fn draft_replace_keeps_duplicate_lines_rejects_empty_and_reserves_nothing() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Replace Vendor").await;
+    let (product_id, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor, "SKU-DRAFT-002", 10).await;
+    let draft = create_draft(&store, &cookie, vendor, "draft-replace-1").await;
+    let draft_id = draft["id"].as_str().expect("draft id");
+
+    let empty = put_lines(&store, &cookie, draft_id, json!([])).await;
+    assert_eq!(empty.status, 400, "an empty line set is rejected");
+
+    let no_lines = place_draft(&store, &cookie, draft_id, "place-empty-1").await;
+    assert_eq!(
+        no_lines.status, 422,
+        "a draft with no lines cannot be placed"
+    );
+
+    let duplicate_lines = json!([
+        {"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 2},
+        {"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 3}
+    ]);
+    let replaced = put_lines(&store, &cookie, draft_id, duplicate_lines).await;
+    assert_eq!(replaced.status, 200);
+    let body: Value = serde_json::from_slice(&replaced.body).expect("json");
+    assert_eq!(body["state"], "draft");
+    assert_eq!(body["currency"], "USD");
+    assert_eq!(body["subtotal_minor"], 5000);
+    assert_eq!(body["tax_minor"], 500);
+    assert_eq!(body["total_minor"], 5500);
+    assert_eq!(
+        body["lines"].as_array().expect("lines").len(),
+        2,
+        "duplicate lines stay separate"
+    );
+
+    let fetched: Value = serde_json::from_slice(
+        &oneshot(
+            &store,
+            "GET",
+            &format!("/v1/order-drafts/{draft_id}"),
+            Some(&cookie),
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    let lines = fetched["lines"].as_array().expect("lines");
+    assert_eq!(lines.len(), 2);
+    let ids: Vec<&str> = lines
+        .iter()
+        .map(|l| l["id"].as_str().expect("line id"))
+        .collect();
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    assert_eq!(ids, sorted, "lines come back in stable line-id order");
+    assert!(lines.iter().all(|l| l["reservation_id"].is_null()));
+    assert!(
+        fetched["reservation_id"].is_null(),
+        "a draft has no legacy reservation"
+    );
+
+    let (_, reserved) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
+    assert_eq!(reserved, 0, "replace must not reserve stock");
+}
+
+#[tokio::test]
+async fn draft_replace_rejects_other_vendor_product_or_warehouse_and_keeps_lines() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor_a = create_vendor(&store, &cookie, "Vendor A").await;
+    let vendor_b = create_vendor(&store, &cookie, "Vendor B").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor_a, "SKU-VA-001", 5).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor_b, "SKU-VB-001", 5).await;
+    let draft = create_draft(&store, &cookie, vendor_a, "draft-vendor-1").await;
+    let draft_id = draft["id"].as_str().expect("draft id");
+
+    let baseline = put_lines(
+        &store,
+        &cookie,
+        draft_id,
+        json!([{"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1}]),
+    )
+    .await;
+    assert_eq!(baseline.status, 200);
+
+    let foreign_product = put_lines(
+        &store,
+        &cookie,
+        draft_id,
+        json!([{"product_id": product_b, "warehouse_id": warehouse_a, "quantity": 1}]),
+    )
+    .await;
+    assert_eq!(
+        foreign_product.status, 422,
+        "another vendor's product is rejected"
+    );
+
+    let foreign_warehouse = put_lines(
+        &store,
+        &cookie,
+        draft_id,
+        json!([{"product_id": product_a, "warehouse_id": warehouse_b, "quantity": 1}]),
+    )
+    .await;
+    assert_eq!(
+        foreign_warehouse.status, 422,
+        "another vendor's warehouse is rejected"
+    );
+
+    let fetched: Value = serde_json::from_slice(
+        &oneshot(
+            &store,
+            "GET",
+            &format!("/v1/order-drafts/{draft_id}"),
+            Some(&cookie),
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    let lines = fetched["lines"].as_array().expect("lines");
+    assert_eq!(
+        lines.len(),
+        1,
+        "rejected replaces leave the stored lines unchanged"
+    );
+    assert_eq!(lines[0]["product_id"], product_a.as_str());
+    assert_eq!(lines[0]["warehouse_id"], warehouse_a.as_str());
+}
+
+#[tokio::test]
+async fn draft_routes_deny_other_vendor_staff_and_allow_headquarters() {
+    let (store, _schema) = migrated_store().await;
+    let hq = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor_a = create_vendor(&store, &hq, "Scoped A").await;
+    let vendor_b = create_vendor(&store, &hq, "Scoped B").await;
+    let draft = create_draft(&store, &hq, vendor_a, "draft-scope-1").await;
+    let draft_id = draft["id"].as_str().expect("draft id");
+    let staff_b = vendor_staff_cookie(&store, &hq, vendor_b, &["order.read", "order.write"]).await;
+
+    let get_denied = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/order-drafts/{draft_id}"),
+        Some(&staff_b),
+        None,
+    )
+    .await;
+    assert_eq!(get_denied.status, 403);
+
+    let put_denied = put_lines(&store, &staff_b, draft_id, json!([])).await;
+    assert_eq!(
+        put_denied.status, 403,
+        "scope is checked before body validation"
+    );
+
+    let create_denied = oneshot(
+        &store,
+        "POST",
+        "/v1/order-drafts",
+        Some(&staff_b),
+        Some(&json!({"vendor_id": vendor_a, "idempotency_key": "draft-scope-2"}).to_string()),
+    )
+    .await;
+    assert_eq!(create_denied.status, 403);
+
+    let place_denied = place_draft(&store, &staff_b, draft_id, "place-scope-1").await;
+    assert_eq!(
+        place_denied.status, 403,
+        "place authorizes against the stored vendor"
+    );
+    let cancel_denied = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/order-drafts/{draft_id}/cancel"),
+        Some(&staff_b),
+        None,
+    )
+    .await;
+    assert_eq!(
+        cancel_denied.status, 403,
+        "cancel authorizes against the stored vendor"
+    );
+
+    let hq_get = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/order-drafts/{draft_id}"),
+        Some(&hq),
+        None,
+    )
+    .await;
+    assert_eq!(hq_get.status, 200, "headquarters acts across vendors");
+}
+
+#[tokio::test]
+async fn place_reserves_each_line_snapshots_prices_applies_tax_once_and_is_idempotent() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Place Vendor").await;
+    let (product_id, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor, "SKU-PLACE-001", 10).await;
+    let draft = create_draft(&store, &cookie, vendor, "draft-place-1").await;
+    let draft_id = draft["id"].as_str().expect("draft id");
+    let saved = put_lines(
+        &store,
+        &cookie,
+        draft_id,
+        json!([
+            {"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 2},
+            {"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 3}
+        ]),
+    )
+    .await;
+    assert_eq!(saved.status, 200);
+
+    let placed = place_draft(&store, &cookie, draft_id, "place-key-1").await;
+    assert_eq!(placed.status, 200, "place succeeds");
+    let frozen = put_lines(
+        &store,
+        &cookie,
+        draft_id,
+        json!([{"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 1}]),
+    )
+    .await;
+    assert_eq!(
+        frozen.status, 409,
+        "lines are frozen once the order is placed"
+    );
+    let order: Value = serde_json::from_slice(&placed.body).expect("json");
+    assert_eq!(order["state"], "pending");
+    assert_eq!(order["subtotal_minor"], 5000);
+    assert_eq!(order["tax_minor"], 500);
+    assert_eq!(order["total_minor"], 5500);
+    assert!(
+        order["warehouse_id"].is_null(),
+        "multi-line orders have null legacy scalars"
+    );
+    assert!(order["product_id"].is_null());
+    assert!(order["quantity"].is_null());
+    assert!(order["reservation_id"].is_null());
+
+    let lines = order["lines"].as_array().expect("lines");
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines.iter().all(|l| l["reservation_id"].is_string()),
+        "each line holds a reservation"
+    );
+    assert!(
+        lines.iter().all(|l| l["unit_price_minor"] == 1000),
+        "price snapshot from the product"
+    );
+
+    let (_, reserved) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
+    assert_eq!(reserved, 5, "one reservation per line, quantities summed");
+
+    let again = place_draft(&store, &cookie, draft_id, "place-key-1").await;
+    assert_eq!(
+        again.status, 200,
+        "a repeated place key returns the placed order"
+    );
+    let again: Value = serde_json::from_slice(&again.body).expect("json");
+    assert_eq!(again["id"], order["id"]);
+    let (_, reserved_after_retry) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
+    assert_eq!(
+        reserved_after_retry, 5,
+        "a repeated place does not reserve twice"
+    );
+}
+
+#[tokio::test]
+async fn one_line_placed_draft_keeps_legacy_scalars_populated() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Single Vendor").await;
+    let (product_id, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor, "SKU-SINGLE-001", 4).await;
+    let draft = create_draft(&store, &cookie, vendor, "draft-single-1").await;
+    let draft_id = draft["id"].as_str().expect("draft id");
+    assert_eq!(
+        put_lines(
+            &store,
+            &cookie,
+            draft_id,
+            json!([{"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 2}]),
+        )
+        .await
+        .status,
+        200
+    );
+
+    let placed = place_draft(&store, &cookie, draft_id, "place-single-1").await;
+    assert_eq!(placed.status, 200);
+    let order: Value = serde_json::from_slice(&placed.body).expect("json");
+    assert_eq!(order["warehouse_id"], warehouse_id.as_str());
+    assert_eq!(order["product_id"], product_id.as_str());
+    assert_eq!(order["quantity"], 2);
+    assert_eq!(order["reservation_id"], order["lines"][0]["reservation_id"]);
+    assert!(order["reservation_id"].is_string());
+}
+
+#[tokio::test]
+async fn place_rolls_back_every_reservation_when_one_line_is_insufficient() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Rollback Vendor").await;
+    let (p1, w1) = seed_catalog(&store, &cookie, vendor, "SKU-RB-001", 2).await;
+    let (p2, w2) = seed_catalog(&store, &cookie, vendor, "SKU-RB-002", 1).await;
+    let draft = create_draft(&store, &cookie, vendor, "draft-rollback-1").await;
+    let draft_id = draft["id"].as_str().expect("draft id");
+    assert_eq!(
+        put_lines(
+            &store,
+            &cookie,
+            draft_id,
+            json!([
+                {"product_id": p1, "warehouse_id": w1, "quantity": 2},
+                {"product_id": p2, "warehouse_id": w2, "quantity": 5}
+            ]),
+        )
+        .await
+        .status,
+        200
+    );
+
+    let placed = place_draft(&store, &cookie, draft_id, "place-rollback-1").await;
+    assert_eq!(
+        placed.status, 409,
+        "insufficient stock on any line fails place"
+    );
+
+    let (_, reserved_p1) = stock_levels(&store, &cookie, &w1, &p1).await;
+    let (_, reserved_p2) = stock_levels(&store, &cookie, &w2, &p2).await;
+    assert_eq!(reserved_p1, 0, "the first line's reservation rolled back");
+    assert_eq!(reserved_p2, 0);
+
+    let fetched: Value = serde_json::from_slice(
+        &oneshot(
+            &store,
+            "GET",
+            &format!("/v1/order-drafts/{draft_id}"),
+            Some(&cookie),
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    assert_eq!(fetched["state"], "draft", "the draft stays a draft");
+}
+
+#[tokio::test]
+async fn place_uses_variant_price_when_present_and_product_price_otherwise() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Variant Vendor").await;
+
+    let product: Value = serde_json::from_slice(
+        &oneshot(
+            &store,
+            "POST",
+            "/v1/products",
+            Some(&cookie),
+            Some(
+                &json!({
+                    "vendor_id": vendor,
+                    "sku": "SKU-VAR-001",
+                    "title": "Fake variant product",
+                    "currency": "usd",
+                    "price_minor": 1000,
+                    "variants": [
+                        { "sku": "SKU-VAR-001-M", "size": "M", "color": "Indigo" },
+                        { "sku": "SKU-VAR-001-L", "size": "L", "color": "Black", "price_minor": 1500 }
+                    ]
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    let product_id = product["id"].as_str().expect("product id").to_owned();
+    let medium_id = product["variants"][0]["id"]
+        .as_str()
+        .expect("variant M id")
+        .to_owned();
+    let large_id = product["variants"][1]["id"]
+        .as_str()
+        .expect("variant L id")
+        .to_owned();
+    let (wh_id, _) = {
+        let wh: Value = serde_json::from_slice(
+            &oneshot(
+                &store,
+                "POST",
+                "/v1/catalog/warehouses",
+                Some(&cookie),
+                Some(
+                    &json!({"vendor_id": vendor, "code": "WH-VAR", "name": "Variant warehouse"})
+                        .to_string(),
+                ),
+            )
+            .await
+            .body,
+        )
+        .expect("json");
+        (wh["id"].as_str().expect("wh").to_owned(), ())
+    };
+    assert_eq!(
+        oneshot(
+            &store,
+            "PUT",
+            &format!("/v1/inventory/{wh_id}/{product_id}"),
+            Some(&cookie),
+            Some(&json!({"on_hand": 10}).to_string()),
+        )
+        .await
+        .status,
+        200
+    );
+
+    let draft = create_draft(&store, &cookie, vendor, "draft-variant-1").await;
+    let draft_id = draft["id"].as_str().expect("draft id");
+    assert_eq!(
+        put_lines(
+            &store,
+            &cookie,
+            draft_id,
+            json!([
+                {"product_id": product_id, "variant_id": large_id, "warehouse_id": wh_id, "quantity": 1},
+                {"product_id": product_id, "variant_id": medium_id, "warehouse_id": wh_id, "quantity": 2}
+            ]),
+        )
+        .await
+        .status,
+        200
+    );
+
+    let placed = place_draft(&store, &cookie, draft_id, "place-variant-1").await;
+    assert_eq!(placed.status, 200);
+    let order: Value = serde_json::from_slice(&placed.body).expect("json");
+    assert_eq!(
+        order["subtotal_minor"],
+        1500 + 2 * 1000,
+        "variant price when set, product price otherwise"
+    );
+    let mut prices: Vec<i64> = order["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .map(|l| l["unit_price_minor"].as_i64().expect("price"))
+        .collect();
+    prices.sort_unstable();
+    assert_eq!(prices, vec![1000, 1500]);
+}
+
+#[tokio::test]
+async fn place_rejects_stored_line_with_foreign_warehouse_and_reserves_nothing() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor_a = create_vendor(&store, &cookie, "Stored A").await;
+    let vendor_b = create_vendor(&store, &cookie, "Stored B").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor_a, "SKU-SA-001", 5).await;
+    let (_product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor_b, "SKU-SB-001", 5).await;
+    let draft = create_draft(&store, &cookie, vendor_a, "draft-stored-1").await;
+    let draft_id = draft["id"].as_str().expect("draft id").to_owned();
+
+    // Replace rejects a foreign warehouse, so the line is written straight to storage here.
+    let draft_uuid: Uuid = draft_id.parse().expect("uuid");
+    let foreign_warehouse: Uuid = warehouse_b.parse().expect("uuid");
+    let product_uuid: Uuid = product_a.parse().expect("uuid");
+    let mut tx = storage_contract::StoragePort::begin(&store)
+        .await
+        .expect("begin");
+    <storage_postgres::PgTx as storage_contract::OrderOutboxPort>::insert_order_line(
+        &mut tx,
+        &storage_contract::OrderLineRow {
+            id: Uuid::now_v7(),
+            order_id: draft_uuid,
+            product_id: product_uuid,
+            variant_id: None,
+            warehouse_id: foreign_warehouse,
+            quantity: 1,
+            unit_price_minor: 1000,
+            line_subtotal_minor: 1000,
+            reservation_id: None,
+        },
+    )
+    .await
+    .expect("insert foreign line");
+    storage_contract::StorageTx::commit(tx)
+        .await
+        .expect("commit");
+
+    let placed = place_draft(&store, &cookie, &draft_id, "place-stored-1").await;
+    assert_eq!(
+        placed.status, 422,
+        "place rejects a stored line on another vendor's warehouse"
+    );
+    let (_, reserved) = stock_levels(&store, &cookie, &warehouse_a, &product_a).await;
+    assert_eq!(
+        reserved, 0,
+        "no reservation remains after the rejected place"
+    );
+}
+
+#[tokio::test]
+async fn draft_cancel_leaves_stock_unchanged_and_payment_routes_reject_drafts() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Cancel Vendor").await;
+    let (product_id, warehouse_id) = seed_catalog(&store, &cookie, vendor, "SKU-DC-001", 4).await;
+
+    let draft = create_draft(&store, &cookie, vendor, "draft-cancel-1").await;
+    let draft_id = draft["id"].as_str().expect("draft id");
+    assert_eq!(
+        put_lines(
+            &store,
+            &cookie,
+            draft_id,
+            json!([{"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 2}]),
+        )
+        .await
+        .status,
+        200
+    );
+    let cancelled = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/order-drafts/{draft_id}/cancel"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(cancelled.status, 200);
+    let cancelled: Value = serde_json::from_slice(&cancelled.body).expect("json");
+    assert_eq!(cancelled["state"], "cancelled");
+    let (on_hand, reserved) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
+    assert_eq!(
+        (on_hand, reserved),
+        (4, 0),
+        "draft cancel never touches stock"
+    );
+
+    let open = create_draft(&store, &cookie, vendor, "draft-reject-1").await;
+    let open_id = open["id"].as_str().expect("draft id");
+    assert_eq!(
+        put_lines(
+            &store,
+            &cookie,
+            open_id,
+            json!([{"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 1}]),
+        )
+        .await
+        .status,
+        200
+    );
+    for (path, body) in [
+        ("authorize", json!({"payment_ref": "auth-draft"})),
+        ("pay", json!({"payment_ref": "pay-draft"})),
+        ("fulfill", json!({"fulfillment_ref": "ful-draft"})),
+    ] {
+        let rejected = oneshot(
+            &store,
+            "POST",
+            &format!("/v1/orders/{open_id}/{path}"),
+            Some(&cookie),
+            Some(&body.to_string()),
+        )
+        .await;
+        assert_eq!(rejected.status, 409, "{path} must reject a draft");
+    }
+}
+
+#[tokio::test]
+async fn multi_line_pay_commits_and_cancel_releases_every_line_reservation() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Multi Vendor").await;
+    let (p1, w1) = seed_catalog(&store, &cookie, vendor, "SKU-ML-001", 10).await;
+    let (p2, w2) = seed_catalog(&store, &cookie, vendor, "SKU-ML-002", 10).await;
+
+    let pay_draft = create_draft(&store, &cookie, vendor, "draft-ml-pay").await;
+    let pay_id = pay_draft["id"].as_str().expect("id").to_owned();
+    put_lines(
+        &store,
+        &cookie,
+        &pay_id,
+        json!([
+            {"product_id": p1, "warehouse_id": w1, "quantity": 2},
+            {"product_id": p2, "warehouse_id": w2, "quantity": 1}
+        ]),
+    )
+    .await;
+    assert_eq!(
+        place_draft(&store, &cookie, &pay_id, "place-ml-pay")
+            .await
+            .status,
+        200
+    );
+    assert_eq!(stock_levels(&store, &cookie, &w1, &p1).await, (10, 2));
+    assert_eq!(stock_levels(&store, &cookie, &w2, &p2).await, (10, 1));
+
+    let paid = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{pay_id}/pay"),
+        Some(&cookie),
+        Some(&json!({"payment_ref": "pay-ml-1"}).to_string()),
+    )
+    .await;
+    assert_eq!(paid.status, 200);
+    assert_eq!(
+        stock_levels(&store, &cookie, &w1, &p1).await,
+        (8, 0),
+        "pay commits every line"
+    );
+    assert_eq!(stock_levels(&store, &cookie, &w2, &p2).await, (9, 0));
+
+    let cancel_draft = create_draft(&store, &cookie, vendor, "draft-ml-cancel").await;
+    let cancel_id = cancel_draft["id"].as_str().expect("id").to_owned();
+    put_lines(
+        &store,
+        &cookie,
+        &cancel_id,
+        json!([
+            {"product_id": p1, "warehouse_id": w1, "quantity": 3},
+            {"product_id": p2, "warehouse_id": w2, "quantity": 2}
+        ]),
+    )
+    .await;
+    assert_eq!(
+        place_draft(&store, &cookie, &cancel_id, "place-ml-cancel")
+            .await
+            .status,
+        200
+    );
+    assert_eq!(stock_levels(&store, &cookie, &w1, &p1).await, (8, 3));
+    assert_eq!(stock_levels(&store, &cookie, &w2, &p2).await, (9, 2));
+
+    let cancelled = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{cancel_id}/cancel"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(cancelled.status, 200);
+    assert_eq!(
+        stock_levels(&store, &cookie, &w1, &p1).await,
+        (8, 0),
+        "cancel releases every line"
+    );
+    assert_eq!(stock_levels(&store, &cookie, &w2, &p2).await, (9, 0));
+}
+
+#[tokio::test]
+async fn draft_lines_must_share_one_currency() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Currency Vendor").await;
+    let (usd_product, usd_warehouse) =
+        seed_catalog(&store, &cookie, vendor, "SKU-CUR-USD", 5).await;
+    let inr: Value = serde_json::from_slice(
+        &oneshot(
+            &store,
+            "POST",
+            "/v1/products",
+            Some(&cookie),
+            Some(
+                &json!({
+                    "vendor_id": vendor,
+                    "sku": "SKU-CUR-INR",
+                    "title": "Fake rupee product",
+                    "currency": "INR",
+                    "price_minor": 2000
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    let inr_product = inr["id"].as_str().expect("product id").to_owned();
+    let draft = create_draft(&store, &cookie, vendor, "draft-currency-1").await;
+    let draft_id = draft["id"].as_str().expect("draft id");
+
+    let mixed = put_lines(
+        &store,
+        &cookie,
+        draft_id,
+        json!([
+            {"product_id": usd_product, "warehouse_id": usd_warehouse, "quantity": 1},
+            {"product_id": inr_product, "warehouse_id": usd_warehouse, "quantity": 1}
+        ]),
+    )
+    .await;
+    assert_eq!(mixed.status, 422, "lines in two currencies are rejected");
+}
+
+#[tokio::test]
+async fn place_key_reused_on_another_draft_conflicts_and_reserves_nothing() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Reuse Vendor").await;
+    let (product_id, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor, "SKU-REUSE-001", 10).await;
+
+    let first = create_draft(&store, &cookie, vendor, "draft-reuse-1").await;
+    let first_id = first["id"].as_str().expect("draft id");
+    let second = create_draft(&store, &cookie, vendor, "draft-reuse-2").await;
+    let second_id = second["id"].as_str().expect("draft id");
+    for id in [first_id, second_id] {
+        assert_eq!(
+            put_lines(
+                &store,
+                &cookie,
+                id,
+                json!([{"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 2}]),
+            )
+            .await
+            .status,
+            200
+        );
+    }
+
+    assert_eq!(
+        place_draft(&store, &cookie, first_id, "place-reused-key")
+            .await
+            .status,
+        200
+    );
+    let reused = place_draft(&store, &cookie, second_id, "place-reused-key").await;
+    assert_eq!(
+        reused.status, 409,
+        "a placement key already used by another order conflicts"
+    );
+
+    let (_, reserved) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
+    assert_eq!(reserved, 2, "only the first draft holds stock");
+    let fetched: Value = serde_json::from_slice(
+        &oneshot(
+            &store,
+            "GET",
+            &format!("/v1/order-drafts/{second_id}"),
+            Some(&cookie),
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    assert_eq!(fetched["state"], "draft", "the second draft stays a draft");
+}
+
+#[tokio::test]
+async fn draft_rejects_inactive_product_and_inactive_variant_on_replace_and_place() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Inactive Vendor").await;
+    let (active_product, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor, "SKU-ACT-001", 10).await;
+    let warehouse_uuid: Uuid = warehouse_id.parse().expect("uuid");
+    let active_product_uuid: Uuid = active_product.parse().expect("uuid");
+
+    let inactive_product_id = Uuid::now_v7();
+    let inactive_variant_id = Uuid::now_v7();
+    let mut tx = storage_contract::StoragePort::begin(&store)
+        .await
+        .expect("begin");
+    <storage_postgres::PgTx as storage_contract::CatalogInventoryPort>::create_product(
+        &mut tx,
+        &storage_contract::ProductRow {
+            id: inactive_product_id,
+            vendor_id: vendor,
+            sku: "SKU-INACT-001".to_owned(),
+            title: "Inactive Product".to_owned(),
+            currency: "USD".to_owned(),
+            price_minor: 1000,
+            active: false,
+        },
+    )
+    .await
+    .expect("create inactive product");
+    <storage_postgres::PgTx as storage_contract::CatalogInventoryPort>::create_product_variants(
+        &mut tx,
+        &[storage_contract::ProductVariantRow {
+            id: inactive_variant_id,
+            product_id: active_product_uuid,
+            sku: "SKU-ACT-001-INACT".to_owned(),
+            size: "M".to_owned(),
+            color: "Gray".to_owned(),
+            price_minor: Some(1200),
+            active: false,
+        }],
+    )
+    .await
+    .expect("create inactive variant");
+    storage_contract::StorageTx::commit(tx)
+        .await
+        .expect("commit");
+
+    let draft = create_draft(&store, &cookie, vendor, "draft-inactive-1").await;
+    let draft_id = draft["id"].as_str().expect("draft id");
+
+    let resp = put_lines(
+        &store,
+        &cookie,
+        draft_id,
+        json!([{"product_id": inactive_product_id, "warehouse_id": warehouse_id, "quantity": 1}]),
+    )
+    .await;
+    assert_eq!(resp.status, 422, "inactive product is rejected on replace");
+
+    let resp = put_lines(
+        &store,
+        &cookie,
+        draft_id,
+        json!([{"product_id": active_product, "variant_id": inactive_variant_id, "warehouse_id": warehouse_id, "quantity": 1}]),
+    )
+    .await;
+    assert_eq!(resp.status, 422, "inactive variant is rejected on replace");
+
+    // Also verify place rejects a stored line pointing at an inactive product.
+    let draft_uuid: Uuid = draft_id.parse().expect("uuid");
+    let mut tx = storage_contract::StoragePort::begin(&store)
+        .await
+        .expect("begin");
+    <storage_postgres::PgTx as storage_contract::OrderOutboxPort>::insert_order_line(
+        &mut tx,
+        &storage_contract::OrderLineRow {
+            id: Uuid::now_v7(),
+            order_id: draft_uuid,
+            product_id: inactive_product_id,
+            variant_id: None,
+            warehouse_id: warehouse_uuid,
+            quantity: 1,
+            unit_price_minor: 1000,
+            line_subtotal_minor: 1000,
+            reservation_id: None,
+        },
+    )
+    .await
+    .expect("insert line");
+    storage_contract::StorageTx::commit(tx)
+        .await
+        .expect("commit");
+
+    let placed = place_draft(&store, &cookie, draft_id, "place-inactive-1").await;
+    assert_eq!(placed.status, 422, "inactive product is rejected on place");
+}
