@@ -694,6 +694,40 @@ pub struct OrderTransition<'a> {
     pub fulfill_idempotency_key: Option<&'a str>,
 }
 
+/// Totals and placement fields written when a draft order is saved or placed.
+///
+/// The update only applies while the order is still in `expected_state`, so a
+/// draft that was placed or cancelled concurrently is left unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftOrderUpdate<'a> {
+    /// Order UUID.
+    pub id: Uuid,
+    /// Required current state (`draft`).
+    pub expected_state: &'a str,
+    /// Target state (`draft` when saving lines, `pending` when placing).
+    pub next_state: &'a str,
+    /// ISO-4217 currency shared by every line.
+    pub currency: &'a str,
+    /// Sum of line subtotals in minor units.
+    pub subtotal_minor: i64,
+    /// Manual tax in minor units.
+    pub tax_minor: i64,
+    /// Manual tax line breakdown.
+    pub tax_lines: serde_json::Value,
+    /// Subtotal plus tax in minor units.
+    pub total_minor: i64,
+    /// Legacy one-line projection; `None` unless the order has exactly one line.
+    pub warehouse_id: Option<Uuid>,
+    /// Legacy one-line projection; `None` unless the order has exactly one line.
+    pub product_id: Option<Uuid>,
+    /// Legacy one-line projection; `None` unless the order has exactly one line.
+    pub quantity: Option<i64>,
+    /// Legacy one-line projection; `None` unless the order has exactly one line.
+    pub reservation_id: Option<Uuid>,
+    /// Placement idempotency key, recorded when the draft is placed.
+    pub place_idempotency_key: Option<&'a str>,
+}
+
 /// Persisted transactional outbox event row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxEventRow {
@@ -746,6 +780,13 @@ pub trait OrderOutboxPort {
     fn transition_order_state(
         &mut self,
         transition: OrderTransition<'_>,
+    ) -> impl Future<Output = Result<Option<OrderRow>, PersistError>> + Send;
+
+    /// Updates totals and placement fields on a draft order while it is still in `expected_state`.
+    /// Returns `Ok(None)` if the order does not exist or is not in `expected_state`.
+    fn update_draft_order(
+        &mut self,
+        update: &DraftOrderUpdate<'_>,
     ) -> impl Future<Output = Result<Option<OrderRow>, PersistError>> + Send;
 
     /// Appends an event to the transactional outbox inside the active transaction.

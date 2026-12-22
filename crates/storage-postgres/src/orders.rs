@@ -2,8 +2,8 @@
 
 use sqlx::Row;
 use storage_contract::{
-    AuditRecordRow, OrderLineRow, OrderOutboxPort, OrderRow, OrderTransition, OutboxEventRow,
-    PersistError,
+    AuditRecordRow, DraftOrderUpdate, OrderLineRow, OrderOutboxPort, OrderRow, OrderTransition,
+    OutboxEventRow, PersistError,
 };
 use uuid::Uuid;
 
@@ -172,6 +172,48 @@ impl OrderOutboxPort for PgTx {
             .bind(t.authorize_idempotency_key)
             .bind(t.pay_idempotency_key)
             .bind(t.fulfill_idempotency_key)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(crate::error_map::map_sqlx)?;
+        Ok(row.as_ref().map(map_order))
+    }
+
+    async fn update_draft_order(
+        &mut self,
+        u: &DraftOrderUpdate<'_>,
+    ) -> Result<Option<OrderRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let sql = format!(
+            "UPDATE orders \
+             SET state = $3, \
+                 currency = $4, \
+                 subtotal_minor = $5, \
+                 tax_minor = $6, \
+                 tax_lines = $7, \
+                 total_minor = $8, \
+                 warehouse_id = $9, \
+                 product_id = $10, \
+                 quantity = $11, \
+                 reservation_id = $12, \
+                 place_idempotency_key = COALESCE($13, place_idempotency_key), \
+                 updated_at = now() \
+             WHERE id = $1 AND state = $2 \
+             RETURNING {ORDER_COLUMNS}"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(u.id)
+            .bind(u.expected_state)
+            .bind(u.next_state)
+            .bind(u.currency)
+            .bind(u.subtotal_minor)
+            .bind(u.tax_minor)
+            .bind(&u.tax_lines)
+            .bind(u.total_minor)
+            .bind(u.warehouse_id)
+            .bind(u.product_id)
+            .bind(u.quantity)
+            .bind(u.reservation_id)
+            .bind(u.place_idempotency_key)
             .fetch_optional(&mut **tx)
             .await
             .map_err(crate::error_map::map_sqlx)?;
