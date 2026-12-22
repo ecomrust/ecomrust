@@ -72,15 +72,19 @@ pub struct AuditQuery {
 pub struct OrderResponse {
     pub id: Uuid,
     pub vendor_id: Uuid,
-    pub warehouse_id: Uuid,
-    pub product_id: Uuid,
-    pub quantity: i64,
+    /// Legacy one-line projection; `null` for multi-line orders and drafts.
+    pub warehouse_id: Option<Uuid>,
+    /// Legacy one-line projection; `null` for multi-line orders and drafts.
+    pub product_id: Option<Uuid>,
+    /// Legacy one-line projection; `null` for multi-line orders and drafts.
+    pub quantity: Option<i64>,
     pub currency: String,
     pub subtotal_minor: i64,
     pub tax_minor: i64,
     pub tax_lines: Value,
     pub total_minor: i64,
-    pub reservation_id: Uuid,
+    /// Legacy one-line projection; `null` when no single reservation is held.
+    pub reservation_id: Option<Uuid>,
     pub state: String,
     pub payment_ref: Option<String>,
     pub fulfillment_ref: Option<String>,
@@ -258,18 +262,21 @@ pub async fn create_order_route(
     };
 
     let order_id = Uuid::now_v7();
+    // The range was validated above, so this conversion cannot truncate. If it
+    // ever failed, the database tax_bps range check would reject the insert.
+    let stored_tax_bps = i32::try_from(tax_bps).unwrap_or(i32::MAX);
     let order_row = OrderRow {
         id: order_id,
         vendor_id: req.vendor_id,
-        warehouse_id: req.warehouse_id,
-        product_id: req.product_id,
-        quantity: req.quantity,
+        warehouse_id: Some(req.warehouse_id),
+        product_id: Some(req.product_id),
+        quantity: Some(req.quantity),
         currency: product.currency,
         subtotal_minor,
         tax_minor,
         tax_lines,
         total_minor,
-        reservation_id: reserved_id,
+        reservation_id: Some(reserved_id),
         state: "pending".to_owned(),
         payment_ref: None,
         fulfillment_ref: None,
@@ -277,6 +284,8 @@ pub async fn create_order_route(
         authorize_idempotency_key: None,
         pay_idempotency_key: None,
         fulfill_idempotency_key: None,
+        tax_bps: stored_tax_bps,
+        place_idempotency_key: None,
     };
 
     let created = match tx.create_order(&order_row).await {
@@ -622,7 +631,9 @@ async fn capture_or_pay_inner(
         }
     };
 
-    if let Err(e) = tx.commit_reservation(updated.reservation_id).await {
+    if let Some(reservation_id) = updated.reservation_id
+        && let Err(e) = tx.commit_reservation(reservation_id).await
+    {
         let _ = tx.rollback().await;
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
@@ -851,7 +862,9 @@ pub async fn cancel_order_route(
         }
     };
 
-    if let Err(e) = tx.release_reservation(updated.reservation_id).await {
+    if let Some(reservation_id) = updated.reservation_id
+        && let Err(e) = tx.release_reservation(reservation_id).await
+    {
         let _ = tx.rollback().await;
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }

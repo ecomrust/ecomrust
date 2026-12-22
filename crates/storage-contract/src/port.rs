@@ -418,6 +418,25 @@ pub struct ProductVariantRow {
     pub active: bool,
 }
 
+/// Durable product media metadata row. Bytes live outside the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductMediaRow {
+    /// Media UUID.
+    pub id: Uuid,
+    /// Owning product UUID.
+    pub product_id: Uuid,
+    /// MIME content type (non-empty).
+    pub content_type: String,
+    /// Stored byte length.
+    pub byte_size: i64,
+    /// Lowercase hex SHA-256 of the stored bytes (64 characters).
+    pub checksum: String,
+    /// Opaque storage key for the media bytes (unique).
+    pub storage_key: String,
+    /// Creation instant.
+    pub created_at: OffsetDateTime,
+}
+
 /// Durable warehouse row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WarehouseRow {
@@ -514,6 +533,26 @@ pub trait CatalogInventoryPort {
         reservation_id: Uuid,
     ) -> impl Future<Output = Result<Option<StockReservationRow>, PersistError>> + Send;
 
+    /// Inserts product media metadata inside the active transaction.
+    /// Does not change product price or inventory.
+    fn insert_product_media(
+        &mut self,
+        media: &ProductMediaRow,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Lists media metadata for one product in insertion order.
+    fn list_product_media(
+        &mut self,
+        product_id: Uuid,
+    ) -> impl Future<Output = Result<Vec<ProductMediaRow>, PersistError>> + Send;
+
+    /// Finds one media metadata row by id, scoped to `product_id`.
+    fn find_product_media(
+        &mut self,
+        product_id: Uuid,
+        media_id: Uuid,
+    ) -> impl Future<Output = Result<Option<ProductMediaRow>, PersistError>> + Send;
+
     /// Inserts a new warehouse.
     fn create_warehouse(
         &mut self,
@@ -573,12 +612,12 @@ pub struct OrderRow {
     pub id: Uuid,
     /// Owning vendor UUID.
     pub vendor_id: Uuid,
-    /// Fulfillment warehouse UUID.
-    pub warehouse_id: Uuid,
-    /// Ordered product UUID.
-    pub product_id: Uuid,
-    /// Ordered unit quantity.
-    pub quantity: i64,
+    /// Legacy one-line projection: fulfillment warehouse UUID (`None` for multi-line drafts).
+    pub warehouse_id: Option<Uuid>,
+    /// Legacy one-line projection: ordered product UUID (`None` for multi-line drafts).
+    pub product_id: Option<Uuid>,
+    /// Legacy one-line projection: ordered unit quantity (`None` for multi-line drafts).
+    pub quantity: Option<i64>,
     /// ISO 4217 currency code.
     pub currency: String,
     /// Subtotal in minor currency units.
@@ -589,10 +628,14 @@ pub struct OrderRow {
     pub tax_lines: serde_json::Value,
     /// Total in minor currency units.
     pub total_minor: i64,
-    /// Linked durable stock reservation UUID.
-    pub reservation_id: Uuid,
-    /// Order FSM state (`pending`, `authorized`, `paid`, `fulfilled`, `cancelled`).
+    /// Legacy one-line projection: linked durable stock reservation UUID (`None` for drafts and multi-line orders).
+    pub reservation_id: Option<Uuid>,
+    /// Order FSM state (`draft`, `pending`, `authorized`, `paid`, `fulfilled`, `cancelled`).
     pub state: String,
+    /// Order-level tax rate in basis points, stored at create (default 1000).
+    pub tax_bps: i32,
+    /// Optional idempotency key recorded when a draft is placed.
+    pub place_idempotency_key: Option<String>,
     /// Optional payment reference recorded on authorize/pay/capture.
     pub payment_ref: Option<String>,
     /// Optional fulfillment reference recorded on fulfill.
@@ -605,6 +648,29 @@ pub struct OrderRow {
     pub pay_idempotency_key: Option<String>,
     /// Optional idempotency key recorded on fulfillment.
     pub fulfill_idempotency_key: Option<String>,
+}
+
+/// Persisted order line row. An order owns one or more lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderLineRow {
+    /// Line UUID.
+    pub id: Uuid,
+    /// Owning order UUID.
+    pub order_id: Uuid,
+    /// Ordered product UUID.
+    pub product_id: Uuid,
+    /// Optional ordered variant UUID.
+    pub variant_id: Option<Uuid>,
+    /// Fulfillment warehouse UUID.
+    pub warehouse_id: Uuid,
+    /// Ordered unit quantity (positive).
+    pub quantity: i64,
+    /// Unit price snapshot in minor units, taken at order placement.
+    pub unit_price_minor: i64,
+    /// Line subtotal in minor units (`unit_price_minor * quantity`).
+    pub line_subtotal_minor: i64,
+    /// Stock reservation UUID held for this line, if any.
+    pub reservation_id: Option<Uuid>,
 }
 
 /// Parameters for an atomic order state transition.
@@ -686,6 +752,25 @@ pub trait OrderOutboxPort {
     fn append_outbox_event(
         &mut self,
         event: &OutboxEventRow,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Inserts one order line inside the active transaction.
+    fn insert_order_line(
+        &mut self,
+        line: &OrderLineRow,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Lists lines for one order ordered by line id.
+    fn list_order_lines(
+        &mut self,
+        order_id: Uuid,
+    ) -> impl Future<Output = Result<Vec<OrderLineRow>, PersistError>> + Send;
+
+    /// Deletes all existing lines for `order_id` and inserts `lines` inside the active transaction.
+    fn replace_order_lines(
+        &mut self,
+        order_id: Uuid,
+        lines: &[OrderLineRow],
     ) -> impl Future<Output = Result<(), PersistError>> + Send;
 
     /// Lists outbox events ordered by creation time ascending.
