@@ -309,3 +309,49 @@ pub async fn migrated_store() -> (PgStore, SchemaGuard) {
         .unwrap_or_else(|e| panic!("migrate: {e}"));
     (store, schema)
 }
+
+/// Sends one request with a raw body and an optional media directory on the app state.
+///
+/// `content_type` sets the `Content-Type` header when present. The media directory
+/// is only set when `media_dir` is `Some`, so callers can assert fail-closed behavior.
+pub async fn oneshot_raw(
+    store: &PgStore,
+    media_dir: Option<&std::path::Path>,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> Call {
+    let state =
+        AppState::new(store.clone()).with_media_dir(media_dir.map(std::path::Path::to_path_buf));
+    let app = router(state);
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(raw) = cookie {
+        builder = builder.header(COOKIE, raw);
+    }
+    if let Some(ct) = content_type {
+        builder = builder.header(CONTENT_TYPE, ct);
+    }
+    let request = builder
+        .body(Body::from(body))
+        .unwrap_or_else(|e| panic!("request {method} {uri}: {e}"));
+    let response = app
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|e| panic!("oneshot {method} {uri}: {e}"));
+    let status = response.status().as_u16();
+    let set_cookie = response
+        .headers()
+        .get(SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap_or_else(|e| panic!("body {method} {uri}: {e}"));
+    Call {
+        status,
+        body: bytes.to_vec(),
+        set_cookie,
+    }
+}

@@ -16,6 +16,7 @@ pub use catalog::{
 };
 mod config;
 mod health;
+mod media;
 mod openapi;
 mod orders;
 mod plugins;
@@ -76,6 +77,18 @@ pub fn router(state: AppState) -> Router {
             post(catalog::create_product_route).get(catalog::list_products_route),
         )
         .route("/v1/products/{id}", get(catalog::get_product_route))
+        .route(
+            "/v1/products/{id}/media",
+            post(media::attach_media_route).get(media::list_media_route),
+        )
+        .route(
+            "/v1/products/{id}/media/{media_id}",
+            get(media::get_media_route),
+        )
+        .route(
+            "/v1/products/{id}/media/{media_id}/content",
+            get(media::get_media_content_route),
+        )
         .route(
             "/v1/products/{id}/variants",
             get(catalog::list_product_variants_route),
@@ -146,7 +159,8 @@ pub async fn build_app(config: &Config) -> Result<Router, anyhow::Error> {
     Ok(router(
         AppState::new(store)
             .with_secure_session_cookie(config.session_cookie_secure())
-            .with_bootstrap_token(config.bootstrap_token().map(str::to_owned)),
+            .with_bootstrap_token(config.bootstrap_token().map(str::to_owned))
+            .with_media_dir(config.media_dir().map(std::path::Path::to_path_buf)),
     ))
 }
 

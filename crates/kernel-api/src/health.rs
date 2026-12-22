@@ -26,6 +26,7 @@ pub struct AppState {
     store: PgStore,
     session_cookie_secure: bool,
     bootstrap_token: Option<String>,
+    media_dir: Option<std::path::PathBuf>,
 }
 
 impl AppState {
@@ -41,7 +42,24 @@ impl AppState {
             store,
             session_cookie_secure: false,
             bootstrap_token: None,
+            media_dir: None,
         }
+    }
+
+    /// Sets the directory that holds product media bytes.
+    ///
+    /// `None` or an empty path leaves media storage unconfigured. Media attach and
+    /// download then fail closed with `503 Service Unavailable`.
+    #[must_use]
+    pub fn with_media_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.media_dir = dir.filter(|p| !p.as_os_str().is_empty());
+        self
+    }
+
+    /// Configured product media directory, when media storage is enabled.
+    #[must_use]
+    pub fn media_dir(&self) -> Option<&std::path::Path> {
+        self.media_dir.as_deref()
     }
 
     /// Sets whether `Set-Cookie` for the staff session includes `Secure`.
