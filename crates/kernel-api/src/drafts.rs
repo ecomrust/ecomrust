@@ -331,6 +331,10 @@ pub async fn create_draft_route(
         // Range checked above, so the conversion cannot truncate.
         tax_bps: i32::try_from(tax_bps).unwrap_or(i32::MAX),
         place_idempotency_key: None,
+        promotion_id: None,
+        discount_minor: 0,
+        shipping_minor: 0,
+        shipping_quote_id: None,
     };
     let created = match tx.create_order(&row).await {
         Ok(o) => o,
@@ -512,6 +516,10 @@ pub async fn replace_draft_route(
         quantity: None,
         reservation_id: None,
         place_idempotency_key: None,
+        promotion_id: None,
+        discount_minor: 0,
+        shipping_minor: 0,
+        shipping_quote_id: None,
     };
     let updated = match tx.update_draft_order(&update).await {
         Ok(Some(o)) => o,
@@ -682,6 +690,10 @@ pub async fn place_draft_route(
         quantity: single.map(|l| l.quantity),
         reservation_id: single.and_then(|l| l.reservation_id),
         place_idempotency_key: Some(key),
+        promotion_id: None,
+        discount_minor: 0,
+        shipping_minor: 0,
+        shipping_quote_id: None,
     };
     let updated = match tx.update_draft_order(&update).await {
         Ok(Some(o)) => o,
