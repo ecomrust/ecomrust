@@ -443,6 +443,54 @@ pub async fn create_order_route(
     };
 
     let created = match tx.create_order(&order_row).await {
+        Ok(existing) if existing.id != order_row.id => {
+            // A concurrent create with the same key won. Drop this reservation and return that order.
+            let _ = tx.rollback().await;
+            let mut replay = match state.store().begin().await {
+                Ok(t) => t,
+                Err(e) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+                }
+            };
+            let order = match replay.find_order_by_idempotency_key(idem_key).await {
+                Ok(Some(order)) => order,
+                Ok(None) => {
+                    let _ = replay.rollback().await;
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        "idempotency key is in use; retry",
+                    );
+                }
+                Err(e) => {
+                    let _ = replay.rollback().await;
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+                }
+            };
+            if let Err(r) = authorize_user(
+                &state,
+                actor_id,
+                Permission::OrderWrite,
+                ResourceRef::Vendor(order.vendor_id),
+            )
+            .await
+            {
+                let _ = replay.rollback().await;
+                return r;
+            }
+            let lines = match replay.list_order_lines(order.id).await {
+                Ok(lines) => lines,
+                Err(e) => {
+                    let _ = replay.rollback().await;
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+                }
+            };
+            let _ = replay.commit().await;
+            return (
+                StatusCode::OK,
+                Json(OrderResponse::from(order).with_lines(lines)),
+            )
+                .into_response();
+        }
         Ok(o) => o,
         Err(e) => {
             let _ = tx.rollback().await;

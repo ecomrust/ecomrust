@@ -376,6 +376,11 @@ pub async fn create_draft_route(
         shipping_quote_id: None,
     };
     let created = match tx.create_order(&row).await {
+        Ok(existing) if existing.id != row.id => {
+            // A concurrent create with the same key committed first. Return that draft.
+            let _ = tx.rollback().await;
+            return replay_draft(&state, actor_id, key).await;
+        }
         Ok(o) => o,
         Err(PersistError::Conflict { .. }) => {
             // A concurrent create with the same key won the unique index. Return its draft.
