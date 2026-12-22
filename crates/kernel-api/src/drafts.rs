@@ -189,6 +189,49 @@ fn totals(priced: &[PricedLine], tax_bps: i64) -> (String, i64, i64, serde_json:
     (currency, subtotal, tax_minor, tax_lines, total)
 }
 
+/// Returns the draft already stored under `key` (200), used when a concurrent create won the key.
+async fn replay_draft(state: &AppState, actor_id: Uuid, key: &str) -> Response {
+    let mut tx = match state.store().begin().await {
+        Ok(t) => t,
+        Err(e) => return internal(e),
+    };
+    let existing = match tx.find_order_by_idempotency_key(key).await {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::CONFLICT, "idempotency key is in use; retry");
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return internal(e);
+        }
+    };
+    if let Err(r) = authorize_user(
+        state,
+        actor_id,
+        Permission::OrderWrite,
+        ResourceRef::Vendor(existing.vendor_id),
+    )
+    .await
+    {
+        let _ = tx.rollback().await;
+        return r;
+    }
+    let lines = match tx.list_order_lines(existing.id).await {
+        Ok(lines) => lines,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return internal(e);
+        }
+    };
+    let _ = tx.commit().await;
+    (
+        StatusCode::OK,
+        Json(OrderResponse::from(existing).with_lines(lines)),
+    )
+        .into_response()
+}
+
 /// `POST /v1/order-drafts` — creates an empty draft. Repeated keys return the existing draft.
 pub async fn create_draft_route(
     State(state): State<AppState>,
@@ -285,6 +328,11 @@ pub async fn create_draft_route(
     };
     let created = match tx.create_order(&row).await {
         Ok(o) => o,
+        Err(PersistError::Conflict { .. }) => {
+            // A concurrent create with the same key won the unique index. Return its draft.
+            let _ = tx.rollback().await;
+            return replay_draft(&state, actor_id, key).await;
+        }
         Err(e) => {
             let _ = tx.rollback().await;
             return internal(e);

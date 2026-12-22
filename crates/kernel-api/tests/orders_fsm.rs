@@ -1227,6 +1227,37 @@ async fn draft_create_is_idempotent_defaults_tax_and_reserves_nothing() {
     let retried: Value = serde_json::from_slice(&retry.body).expect("json");
     assert_eq!(retried["id"], first["id"]);
 
+    let race_body = json!({"vendor_id": vendor, "idempotency_key": "draft-race-1"}).to_string();
+    let (left, right) = tokio::join!(
+        oneshot(
+            &store,
+            "POST",
+            "/v1/order-drafts",
+            Some(&cookie),
+            Some(&race_body)
+        ),
+        oneshot(
+            &store,
+            "POST",
+            "/v1/order-drafts",
+            Some(&cookie),
+            Some(&race_body)
+        ),
+    );
+    let mut statuses = [left.status, right.status];
+    statuses.sort_unstable();
+    assert_eq!(
+        statuses,
+        [200, 201],
+        "one create wins and the other returns the same draft"
+    );
+    let left: Value = serde_json::from_slice(&left.body).expect("json");
+    let right: Value = serde_json::from_slice(&right.body).expect("json");
+    assert_eq!(
+        left["id"], right["id"],
+        "concurrent creates leave one draft"
+    );
+
     let explicit: Value = serde_json::from_slice(
         &oneshot(
             &store,
@@ -1260,6 +1291,12 @@ async fn draft_replace_keeps_duplicate_lines_rejects_empty_and_reserves_nothing(
 
     let empty = put_lines(&store, &cookie, draft_id, json!([])).await;
     assert_eq!(empty.status, 400, "an empty line set is rejected");
+
+    let no_lines = place_draft(&store, &cookie, draft_id, "place-empty-1").await;
+    assert_eq!(
+        no_lines.status, 422,
+        "a draft with no lines cannot be placed"
+    );
 
     let duplicate_lines = json!([
         {"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 2},
@@ -1412,6 +1449,24 @@ async fn draft_routes_deny_other_vendor_staff_and_allow_headquarters() {
     .await;
     assert_eq!(create_denied.status, 403);
 
+    let place_denied = place_draft(&store, &staff_b, draft_id, "place-scope-1").await;
+    assert_eq!(
+        place_denied.status, 403,
+        "place authorizes against the stored vendor"
+    );
+    let cancel_denied = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/order-drafts/{draft_id}/cancel"),
+        Some(&staff_b),
+        None,
+    )
+    .await;
+    assert_eq!(
+        cancel_denied.status, 403,
+        "cancel authorizes against the stored vendor"
+    );
+
     let hq_get = oneshot(
         &store,
         "GET",
@@ -1446,6 +1501,17 @@ async fn place_reserves_each_line_snapshots_prices_applies_tax_once_and_is_idemp
 
     let placed = place_draft(&store, &cookie, draft_id, "place-key-1").await;
     assert_eq!(placed.status, 200, "place succeeds");
+    let frozen = put_lines(
+        &store,
+        &cookie,
+        draft_id,
+        json!([{"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 1}]),
+    )
+    .await;
+    assert_eq!(
+        frozen.status, 409,
+        "lines are frozen once the order is placed"
+    );
     let order: Value = serde_json::from_slice(&placed.body).expect("json");
     assert_eq!(order["state"], "pending");
     assert_eq!(order["subtotal_minor"], 5000);
