@@ -1,4 +1,4 @@
-//! End-to-end test for OpenAPI 3.1.0 spec endpoint.
+//! End-to-end test for OpenAPI 3.1.0 specification completeness.
 
 use axum::body::{Body, to_bytes};
 use http::{Request, StatusCode};
@@ -7,7 +7,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 #[tokio::test]
-async fn openapi_spec_is_valid_3_1_and_lists_core_paths() {
+async fn openapi_spec_is_valid_3_1_and_lists_all_mounted_paths() {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     let app = build_app_from_url(&url).await.expect("build app");
 
@@ -28,9 +28,43 @@ async fn openapi_spec_is_valid_3_1_and_lists_core_paths() {
 
     assert_eq!(doc["openapi"], "3.1.0");
     assert_eq!(doc["info"]["title"], "ecomrust kernel API");
-    assert!(doc["paths"]["/v1/orders"].is_object());
-    assert!(doc["paths"]["/v1/products"].is_object());
-    assert!(doc["paths"]["/v1/outbox"].is_object());
-    assert!(doc["paths"]["/v1/audit"].is_object());
-    assert!(doc["paths"]["/v1/plugins"].is_object());
+
+    for path in [
+        "/health",
+        "/v1/openapi.json",
+        "/v1/session",
+        "/v1/vendors",
+        "/v1/vendors/{id}",
+        "/v1/vendors/{id}/groups",
+        "/v1/vendors/{id}/employees",
+        "/v1/warehouses",
+        "/v1/warehouses/{id}",
+        "/v1/products",
+        "/v1/products/{id}",
+        "/v1/catalog/warehouses",
+        "/v1/inventory/{warehouse_id}/{product_id}",
+        "/v1/reservations",
+        "/v1/reservations/{id}/release",
+        "/v1/reservations/{id}/commit",
+        "/v1/orders",
+        "/v1/orders/{id}",
+        "/v1/orders/{id}/authorize",
+        "/v1/orders/{id}/capture",
+        "/v1/orders/{id}/pay",
+        "/v1/orders/{id}/fulfill",
+        "/v1/orders/{id}/cancel",
+        "/v1/outbox",
+        "/v1/audit",
+        "/v1/plugins",
+        "/v1/plugins/seams",
+        "/v1/plugins/inspect",
+        "/v1/plugins/install",
+        "/v1/plugins/swap",
+        "/v1/plugins/{id}",
+    ] {
+        assert!(
+            doc["paths"][path].is_object(),
+            "OpenAPI spec must document mounted route {path}"
+        );
+    }
 }

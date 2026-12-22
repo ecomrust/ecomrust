@@ -112,8 +112,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/orders/{id}/cancel", post(orders::cancel_order_route))
         .route("/v1/outbox", get(orders::list_outbox_route))
         .route("/v1/audit", get(orders::list_audit_route))
+        .route("/v1/plugins/seams", get(plugins::list_plugin_seams_route))
         .route("/v1/plugins/inspect", post(plugins::inspect_plugin_route))
         .route("/v1/plugins/install", post(plugins::install_plugin_route))
+        .route("/v1/plugins/swap", post(plugins::swap_plugin_route))
+        .route("/v1/plugins/{id}", delete(plugins::remove_plugin_route))
         .merge(openapi::router())
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
         .layer(TimeoutLayer::with_status_code(

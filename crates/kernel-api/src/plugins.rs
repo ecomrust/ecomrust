@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
@@ -38,6 +38,32 @@ pub(crate) struct InstallRequest {
     #[serde(default)]
     pub consent_granted: Option<Vec<Capability>>,
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SwapRequest {
+    pub replace_id: String,
+    pub manifest: PluginManifest,
+    pub artifact_base64: String,
+    #[serde(default)]
+    pub consent_granted: Option<Vec<Capability>>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct PluginSeamView {
+    pub seam: &'static str,
+    pub active_plugin_id: String,
+    pub version: String,
+    pub builtin: bool,
+    pub default_plugin_id: &'static str,
+}
+
+const BUILTIN_SEAMS: [(&str, &str); 4] = [
+    ("payment", "builtin.payment.manual"),
+    ("fulfillment", "builtin.fulfillment.manual"),
+    ("tax", "builtin.tax.manual"),
+    ("auth", "builtin.auth.email_password"),
+];
 
 #[derive(Debug, Serialize)]
 pub(crate) struct InstalledPluginView {
@@ -231,16 +257,314 @@ pub(crate) async fn list_plugins_route(
     }
 }
 
+pub(crate) async fn list_plugin_seams_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_hq_permission(&state, &headers, Permission::PluginRead).await {
+        return resp;
+    }
+    let mut tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            error!(error = ?err, "failed to open transaction for plugin seams");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+    let installed = match tx.list_installed_plugins().await {
+        Ok(rows) => {
+            let _ = tx.commit().await;
+            rows
+        }
+        Err(err) => {
+            error!(error = ?err, "failed to load installed plugins for seams");
+            let _ = tx.rollback().await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    let seams: Vec<PluginSeamView> = BUILTIN_SEAMS
+        .iter()
+        .map(|&(seam, default_id)| {
+            if let Some(active) = installed.iter().find(|p| p.kind == seam) {
+                PluginSeamView {
+                    seam,
+                    active_plugin_id: active.id.clone(),
+                    version: active.version.clone(),
+                    builtin: false,
+                    default_plugin_id: default_id,
+                }
+            } else {
+                PluginSeamView {
+                    seam,
+                    active_plugin_id: default_id.to_string(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    builtin: true,
+                    default_plugin_id: default_id,
+                }
+            }
+        })
+        .collect();
+
+    (StatusCode::OK, Json(seams)).into_response()
+}
+
+pub(crate) async fn swap_plugin_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SwapRequest>,
+) -> Response {
+    let actor_id = match require_hq_permission(&state, &headers, Permission::PluginManage).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let replace_id = body.replace_id.trim();
+    if replace_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "replace_id must not be empty" })),
+        )
+            .into_response();
+    }
+    let artifact_bytes = match decode_artifact(&body.artifact_base64) {
+        Ok(bytes) => bytes,
+        Err(resp) => return resp,
+    };
+
+    let consent = body.consent_granted.map(|caps| ConsentGrant {
+        consented_by: actor_id,
+        granted: caps.into_iter().collect::<BTreeSet<_>>(),
+    });
+
+    // Validate & authorize the replacement plugin BEFORE mutating Postgres so any
+    // failure leaves the previous plugin intact and running.
+    let (inspection, sandbox) =
+        match authorize_install(&body.manifest, &artifact_bytes, consent.as_ref()) {
+            Ok(ok) => ok,
+            Err(err) => {
+                record_plugin_denial(
+                    &state,
+                    actor_id,
+                    "plugin.swap_denied",
+                    &body.manifest.id,
+                    &err,
+                )
+                .await;
+                return plugin_error_response(err);
+            }
+        };
+
+    let granted_capabilities: Vec<String> = sandbox
+        .granted_capabilities()
+        .iter()
+        .map(|c| c.as_str().to_string())
+        .collect();
+
+    let new_row = InstalledPluginRow {
+        id: inspection.id.clone(),
+        name: inspection.name.clone(),
+        version: inspection.version.clone(),
+        kind: inspection.kind.as_str().to_string(),
+        abi_version: inspection.abi_version.clone(),
+        checksum_sha256: inspection.checksum_sha256.clone(),
+        entrypoint: body.manifest.entrypoint.clone(),
+        granted_capabilities,
+        consented_by: actor_id,
+        artifact_bytes,
+    };
+
+    let mut tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            error!(error = ?err, "failed to open transaction for plugin swap");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+
+    let replacing_builtin = BUILTIN_SEAMS
+        .iter()
+        .any(|&(seam, default_id)| default_id == replace_id && seam == new_row.kind);
+
+    if !replacing_builtin {
+        let existing = match tx.find_installed_plugin(replace_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": format!("plugin '{replace_id}' not found") })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                error!(error = ?err, "failed to look up plugin for swap");
+                let _ = tx.rollback().await;
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
+        if existing.kind != new_row.kind {
+            let _ = tx.rollback().await;
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!(
+                        "cannot swap plugin kind '{}' with '{}'",
+                        existing.kind, new_row.kind
+                    )
+                })),
+            )
+                .into_response();
+        }
+        if let Err(err) = tx.delete_installed_plugin(replace_id).await {
+            error!(error = ?err, "failed to delete previous plugin during swap");
+            let _ = tx.rollback().await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+
+    match tx.insert_installed_plugin(&new_row).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = tx.rollback().await;
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": format!("plugin '{}' is already installed", new_row.id) })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            error!(error = ?err, plugin_id = %new_row.id, "failed to insert swapped plugin");
+            let _ = tx.rollback().await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+
+    let actor_str = format!("staff:{actor_id}");
+    let subject_str = format!("plugin:{}", new_row.id);
+    let payload_bytes = match serde_json::to_vec(&json!({
+        "replaced_id": replace_id,
+        "new_id": new_row.id,
+        "version": new_row.version,
+        "kind": new_row.kind,
+        "checksum_sha256": new_row.checksum_sha256,
+        "granted_capabilities": new_row.granted_capabilities,
+    })) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            error!(error = ?err, "failed to serialize plugin.swap audit payload");
+            let _ = tx.rollback().await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let audit = AuditEvent {
+        actor: &actor_str,
+        action: "plugin.swap",
+        subject: Some(&subject_str),
+        payload: Some(&payload_bytes),
+    };
+    if let Err(err) = tx.insert_audit(&audit).await {
+        error!(error = ?err, "failed to append plugin.swap audit");
+        let _ = tx.rollback().await;
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if let Err(err) = tx.commit().await {
+        error!(error = ?err, "failed to commit plugin swap transaction");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
+    (StatusCode::OK, Json(InstalledPluginView::from(new_row))).into_response()
+}
+
+pub(crate) async fn remove_plugin_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let actor_id = match require_hq_permission(&state, &headers, Permission::PluginManage).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if BUILTIN_SEAMS
+        .iter()
+        .any(|&(_, default_id)| default_id == id)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("built-in default plugin '{id}' cannot be removed") })),
+        )
+            .into_response();
+    }
+    let mut tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            error!(error = ?err, "failed to open transaction for plugin remove");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+    match tx.delete_installed_plugin(&id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = tx.rollback().await;
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("plugin '{id}' not found") })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            error!(error = ?err, plugin_id = %id, "failed to delete installed plugin");
+            let _ = tx.rollback().await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+    let actor_str = format!("staff:{actor_id}");
+    let subject_str = format!("plugin:{id}");
+    let payload_bytes = match serde_json::to_vec(&json!({ "removed_id": id })) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            error!(error = ?err, "failed to serialize plugin.remove audit payload");
+            let _ = tx.rollback().await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let audit = AuditEvent {
+        actor: &actor_str,
+        action: "plugin.remove",
+        subject: Some(&subject_str),
+        payload: Some(&payload_bytes),
+    };
+    if let Err(err) = tx.insert_audit(&audit).await {
+        error!(error = ?err, "failed to append plugin.remove audit");
+        let _ = tx.rollback().await;
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if let Err(err) = tx.commit().await {
+        error!(error = ?err, "failed to commit plugin remove transaction");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    (StatusCode::OK, Json(json!({ "removed": id }))).into_response()
+}
+
 async fn record_install_denial(
     state: &AppState,
     actor_id: Uuid,
     plugin_id: &str,
     err: &PluginError,
 ) {
+    record_plugin_denial(state, actor_id, "plugin.install_denied", plugin_id, err).await;
+}
+
+async fn record_plugin_denial(
+    state: &AppState,
+    actor_id: Uuid,
+    action: &str,
+    plugin_id: &str,
+    err: &PluginError,
+) {
     let mut tx = match state.store().begin().await {
         Ok(tx) => tx,
         Err(db_err) => {
-            warn!(error = ?db_err, "failed to open tx for plugin.install_denied audit");
+            warn!(error = ?db_err, action, "failed to open tx for plugin denial audit");
             return;
         }
     };
@@ -252,17 +576,17 @@ async fn record_install_denial(
     };
     let audit = AuditEvent {
         actor: &actor_str,
-        action: "plugin.install_denied",
+        action,
         subject: Some(&subject_str),
         payload: Some(&payload_bytes),
     };
     if let Err(db_err) = tx.insert_audit(&audit).await {
-        warn!(error = ?db_err, "failed to insert plugin.install_denied audit");
+        warn!(error = ?db_err, action, "failed to insert plugin denial audit");
         let _ = tx.rollback().await;
         return;
     }
     if let Err(db_err) = tx.commit().await {
-        warn!(error = ?db_err, "failed to commit plugin.install_denied audit");
+        warn!(error = ?db_err, action, "failed to commit plugin denial audit");
     }
 }
 
