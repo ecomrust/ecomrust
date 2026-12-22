@@ -3943,3 +3943,142 @@ async fn empty_required_fulfillment_fields_return_400_and_leave_lines_open() {
         "open"
     );
 }
+
+#[tokio::test]
+async fn replay_rejects_staff_outside_the_stored_vendor_and_warehouse() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Replay Scope Vendor").await;
+    let other_vendor = create_vendor(&store, &cookie, "Replay Scope Other Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-RS-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-RS-002", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-replay-scope-1",
+        "place-replay-scope-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+
+    let first = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-REPLAY-SCOPE",
+        json!([line_a.clone()]),
+        "replay-scope-1",
+    )
+    .await;
+    assert_eq!(first.status, 200, "headquarters fulfill must succeed first");
+
+    let outsider = vendor_staff_cookie(
+        &store,
+        &cookie,
+        other_vendor,
+        &["order.write", "order.read"],
+    )
+    .await;
+    let outsider_replay = post_fulfillments(
+        &store,
+        &outsider,
+        &order_id,
+        "MANUAL-REPLAY-SCOPE",
+        json!([line_a.clone()]),
+        "replay-scope-1",
+    )
+    .await;
+    assert_eq!(
+        outsider_replay.status, 403,
+        "another vendor's staff must not replay a fulfillment key"
+    );
+
+    let staff_b = warehouse_staff_cookie(
+        &store,
+        &cookie,
+        &warehouse_b,
+        &["order.write", "order.read"],
+    )
+    .await;
+    let foreign_replay = post_fulfillments(
+        &store,
+        &staff_b,
+        &order_id,
+        "MANUAL-REPLAY-SCOPE",
+        json!([line_a]),
+        "replay-scope-1",
+    )
+    .await;
+    assert_eq!(
+        foreign_replay.status, 403,
+        "warehouse staff must not replay a key for another warehouse line"
+    );
+
+    let own_replay = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-REPLAY-SCOPE",
+        json!([line_by_warehouse(&paid, &warehouse_a)["id"]
+            .as_str()
+            .expect("line a")]),
+        "replay-scope-1",
+    )
+    .await;
+    assert_eq!(
+        own_replay.status, 200,
+        "headquarters must still replay the matching key"
+    );
+
+    let closed = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfill"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "fulfillment_ref": "MANUAL-REPLAY-COMPAT",
+                "idempotency_key": "replay-scope-compat"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        closed.status, 200,
+        "compatibility fulfill must close the order"
+    );
+
+    let outsider_compat = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfill"),
+        Some(&outsider),
+        Some(
+            &json!({
+                "fulfillment_ref": "MANUAL-REPLAY-COMPAT",
+                "idempotency_key": "replay-scope-compat"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        outsider_compat.status, 403,
+        "another vendor's staff must not replay compatibility fulfill"
+    );
+    let after = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(after["state"], "fulfilled");
+    assert_eq!(
+        line_by_warehouse(&after, &warehouse_a)["fulfillment_state"],
+        "fulfilled"
+    );
+}

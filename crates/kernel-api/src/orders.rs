@@ -894,13 +894,34 @@ pub async fn fulfill_order_route(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
-    let open_warehouses: Vec<Uuid> = lines
-        .iter()
-        .filter(|line| line.fulfillment_state == "open")
-        .map(|line| line.warehouse_id)
-        .collect();
-    if let Err(r) =
-        authorize_fulfillment_warehouses(&state, actor_id, current.vendor_id, &open_warehouses)
+    // After the order is fulfilled no line stays open. Scope that replay to every
+    // line warehouse so an empty open set cannot skip the warehouse check.
+    let scope_warehouses: Vec<Uuid> = {
+        let open: Vec<Uuid> = lines
+            .iter()
+            .filter(|line| line.fulfillment_state == "open")
+            .map(|line| line.warehouse_id)
+            .collect();
+        if open.is_empty() {
+            lines.iter().map(|line| line.warehouse_id).collect()
+        } else {
+            open
+        }
+    };
+    if lines.is_empty() {
+        if let Err(r) = authorize_user(
+            &state,
+            actor_id,
+            Permission::OrderWrite,
+            ResourceRef::Vendor(current.vendor_id),
+        )
+        .await
+        {
+            let _ = tx.rollback().await;
+            return r;
+        }
+    } else if let Err(r) =
+        authorize_fulfillment_warehouses(&state, actor_id, current.vendor_id, &scope_warehouses)
             .await
     {
         let _ = tx.rollback().await;
@@ -1021,8 +1042,38 @@ pub async fn fulfill_lines_route(
         return r;
     }
 
+    let lines = match tx.list_order_lines(current.id).await {
+        Ok(lines) => lines,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+
     match tx.find_order_fulfillment(current.id, idempotency_key).await {
         Ok(Some(stored)) => {
+            let mut stored_warehouses = Vec::with_capacity(stored.len());
+            for line_id in &stored {
+                let Some(line) = lines.iter().find(|line| line.id == *line_id) else {
+                    let _ = tx.rollback().await;
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "stored fulfillment line is missing",
+                    );
+                };
+                stored_warehouses.push(line.warehouse_id);
+            }
+            if let Err(r) = authorize_fulfillment_warehouses(
+                &state,
+                actor_id,
+                current.vendor_id,
+                &stored_warehouses,
+            )
+            .await
+            {
+                let _ = tx.rollback().await;
+                return r;
+            }
             if !same_line_set(&stored, &req.line_ids) {
                 let _ = tx.rollback().await;
                 return error_response(
@@ -1030,13 +1081,6 @@ pub async fn fulfill_lines_route(
                     "idempotency key was used with a different line set",
                 );
             }
-            let lines = match tx.list_order_lines(current.id).await {
-                Ok(lines) => lines,
-                Err(e) => {
-                    let _ = tx.rollback().await;
-                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-                }
-            };
             if let Err(e) = tx.rollback().await {
                 return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
             }
@@ -1060,13 +1104,6 @@ pub async fn fulfill_lines_route(
         );
     }
 
-    let lines = match tx.list_order_lines(current.id).await {
-        Ok(lines) => lines,
-        Err(e) => {
-            let _ = tx.rollback().await;
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-        }
-    };
     let mut requested_warehouses = Vec::with_capacity(req.line_ids.len());
     for line_id in &req.line_ids {
         let Some(line) = lines.iter().find(|line| line.id == *line_id) else {
@@ -1085,6 +1122,7 @@ pub async fn fulfill_lines_route(
         let _ = tx.rollback().await;
         return r;
     }
+
     for line_id in &req.line_ids {
         let Some(line) = lines.iter().find(|line| line.id == *line_id) else {
             let _ = tx.rollback().await;
