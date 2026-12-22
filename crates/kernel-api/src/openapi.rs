@@ -135,6 +135,7 @@ async fn openapi_spec() -> Json<Value> {
             order_draft_paths(),
             promotion_paths(),
             fulfillment_paths(),
+            webhook_paths(),
         ] {
             if let Value::Object(map) = extra {
                 paths.extend(map);
@@ -257,5 +258,17 @@ fn product_media_paths() -> Value {
                     }
                 }
             }
+    })
+}
+
+fn webhook_paths() -> Value {
+    json!({
+        "/v1/webhooks": {
+            "get": { "summary": "List headquarters webhook endpoints without the signing secret" },
+            "post": { "summary": "Register a headquarters webhook endpoint and return the signing secret once" }
+        },
+        "/v1/webhooks/{id}/disable": {
+            "post": { "summary": "Disable a headquarters webhook endpoint" }
+        }
     })
 }

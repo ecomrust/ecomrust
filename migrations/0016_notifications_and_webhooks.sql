@@ -12,6 +12,11 @@ CREATE TABLE IF NOT EXISTS webhook_endpoints (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+ALTER TABLE installed_plugins DROP CONSTRAINT IF EXISTS installed_plugins_kind_check;
+ALTER TABLE installed_plugins
+    ADD CONSTRAINT installed_plugins_kind_check
+    CHECK (kind IN ('payment', 'fulfillment', 'tax', 'auth', 'notification'));
+
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
     id UUID PRIMARY KEY,
     endpoint_id UUID NOT NULL REFERENCES webhook_endpoints(id) ON DELETE RESTRICT,

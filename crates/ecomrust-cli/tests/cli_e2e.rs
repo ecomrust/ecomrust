@@ -133,7 +133,7 @@ async fn cli_end_to_end_migrate_seed_login_plugin_lifecycle_and_logout() {
     .await
     .expect("plugin seams");
     let seams_json: Value = serde_json::from_str(&seams_out).expect("seams json");
-    assert_eq!(seams_json.as_array().unwrap().len(), 4);
+    assert_eq!(seams_json.as_array().unwrap().len(), 5);
 
     // Prepare plugin v1 and v2 fixture files.
     let wasm_bytes = compile_minimal_wasm();

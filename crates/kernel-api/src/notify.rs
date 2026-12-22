@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
+use plugin_host::{Capability, ConsentGrant, ExecutionLimits, PluginManifest, authorize_install};
 use sha2::Sha256;
+use storage_contract::PluginPort;
 use storage_contract::{
     OrderOutboxPort, OutboxEventRow, PersistError, StoragePort, StorageTx, WebhookDeliveryRow,
     WebhookEndpointRow,
@@ -32,7 +34,9 @@ pub async fn dispatch_outbox(store: &PgStore) -> Result<DispatchReport, PersistE
     let mut claim_tx = store.begin().await?;
     let claimed = claim_tx.claim_lifecycle_outbox(32).await?;
     let endpoints = claim_tx.list_webhook_endpoints().await?;
+    let plugins = claim_tx.list_installed_plugins().await?;
     claim_tx.commit().await?;
+    let plugin_ran = run_notification_plugins(&plugins);
 
     let active: Vec<WebhookEndpointRow> = endpoints
         .into_iter()
@@ -68,8 +72,55 @@ pub async fn dispatch_outbox(store: &PgStore) -> Result<DispatchReport, PersistE
 
     Ok(DispatchReport {
         notified: claimed.len(),
-        notifier: "log",
+        notifier: if plugin_ran { "plugin" } else { "log" },
     })
+}
+
+fn run_notification_plugins(plugins: &[storage_contract::InstalledPluginRow]) -> bool {
+    let mut ran = false;
+    for plugin in plugins
+        .iter()
+        .filter(|plugin| plugin.kind == "notification")
+    {
+        let granted = plugin
+            .granted_capabilities
+            .iter()
+            .filter_map(|name| Capability::parse(name))
+            .collect();
+        let manifest = PluginManifest {
+            id: plugin.id.clone(),
+            name: plugin.name.clone(),
+            version: plugin.version.clone(),
+            kind: plugin_host::PluginKind::Notification,
+            abi_version: plugin.abi_version.clone(),
+            checksum_sha256: plugin.checksum_sha256.clone(),
+            requested_capabilities: plugin
+                .granted_capabilities
+                .iter()
+                .filter_map(|name| Capability::parse(name))
+                .collect(),
+            entrypoint: plugin.entrypoint.clone(),
+        };
+        let consent = ConsentGrant {
+            consented_by: plugin.consented_by,
+            granted,
+        };
+        let Ok((_, sandbox)) = authorize_install(&manifest, &plugin.artifact_bytes, Some(&consent))
+        else {
+            continue;
+        };
+        if sandbox
+            .execute_entrypoint(
+                &plugin.artifact_bytes,
+                &plugin.entrypoint,
+                ExecutionLimits::default(),
+            )
+            .is_ok()
+        {
+            ran = true;
+        }
+    }
+    ran
 }
 
 /// Runs [`dispatch_outbox`] until the process exits.

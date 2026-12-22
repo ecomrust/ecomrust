@@ -4,9 +4,12 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use common::{migrated_store, oneshot, oneshot_bootstrap, session_cookie};
 use hmac::{Hmac, KeyInit, Mac};
 use kernel_api::dispatch_outbox;
+use plugin_host::{ABI_VERSION, sha256_hex};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use storage_contract::{OrderOutboxPort, StoragePort, StorageTx};
@@ -67,6 +70,8 @@ async fn stocked_cookie(store: &storage_postgres::PgStore) -> (String, Uuid, Uui
             "audit.read",
             "vendor.create",
             "vendor_employee.create",
+            "plugin.read",
+            "plugin.manage",
         ],
     )
     .await;
@@ -487,4 +492,81 @@ async fn sixth_failed_webhook_attempt_stops_retrying() {
     dispatch_outbox(&store).await.expect("after terminal");
     assert_eq!(seen.lock().expect("lock").len(), posts);
     assert_eq!(deliveries(&store).await[0].status, "failed");
+}
+
+#[tokio::test]
+async fn installed_notification_plugin_runs_and_ambient_network_stays_denied() {
+    let (store, _schema) = migrated_store().await;
+    let (cookie, vendor_id, warehouse_id, product_id) = stocked_cookie(&store).await;
+    let wasm = wat::parse_str(
+        r#"(module
+            (func (export "notify") (result i32)
+                i32.const 1)
+        )"#,
+    )
+    .expect("wat");
+    let manifest = json!({
+        "id": "ecomrust.notification.logfake",
+        "name": "Fake Notifier",
+        "version": "0.1.0",
+        "kind": "notification",
+        "abi_version": ABI_VERSION,
+        "checksum_sha256": sha256_hex(&wasm),
+        "requested_capabilities": [],
+        "entrypoint": "notify"
+    });
+    let installed = oneshot(
+        &store,
+        "POST",
+        "/v1/plugins/install",
+        Some(&cookie),
+        Some(
+            &json!({
+                "manifest": manifest,
+                "artifact_base64": BASE64_STANDARD.encode(&wasm),
+                "consent_granted": []
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(installed.status, 201);
+
+    let ambient = wat::parse_str(
+        r#"(module
+            (import "ecomrust" "ambient_network" (func $net (result i32)))
+            (func (export "notify") (result i32)
+                call $net)
+        )"#,
+    )
+    .expect("ambient wat");
+    let denied = oneshot(
+        &store,
+        "POST",
+        "/v1/plugins/install",
+        Some(&cookie),
+        Some(
+            &json!({
+                "manifest": {
+                    "id": "ecomrust.notification.ambient",
+                    "name": "Ambient Notifier",
+                    "version": "0.1.0",
+                    "kind": "notification",
+                    "abi_version": ABI_VERSION,
+                    "checksum_sha256": sha256_hex(&ambient),
+                    "requested_capabilities": ["ambient_network"],
+                    "entrypoint": "notify"
+                },
+                "artifact_base64": BASE64_STANDARD.encode(&ambient),
+                "consent_granted": []
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(denied.status, 403);
+
+    create_order(&store, &cookie, vendor_id, warehouse_id, product_id).await;
+    let report = dispatch_outbox(&store).await.expect("dispatch");
+    assert_eq!(report.notifier, "plugin");
 }

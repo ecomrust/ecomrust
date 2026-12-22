@@ -20,6 +20,12 @@ Staff with `order.write` fulfill selected lines with `POST /v1/orders/{id}/fulfi
 
 Staff with `order.write` return one paid or fulfilled line with `POST /v1/orders/{id}/returns`. The body requires `line_id` and `idempotency_key`. Optional `refund_minor` is recorded on the order and must not push `refunded_minor` above `total_minor`. The kernel restocks the line quantity and does not call a processor. Sale totals stay unchanged. Warehouse staff may return only lines in their warehouse binding. Order reads include `refunded_minor` and `returns`.
 
+## Notifications and webhooks
+
+Order requests append lifecycle events to the outbox and return without waiting for a notifier or a subscriber. A worker claims those rows, writes a log notification, and may call an installed notification plugin. Headquarters register a webhook with `POST /v1/webhooks`. The create response returns the signing secret once. Later reads omit it.
+
+Each delivery is signed with HMAC-SHA256 over `timestamp + "." + raw body`. Subscribers read `X-Ecom-Timestamp` and `X-Ecom-Signature`. Delivery is at-least-once. A failed delivery retries with stored backoff and does not fail the order request.
+
 ```
 assets/brand/ecomrust-svg-black-logo.svg
 ```

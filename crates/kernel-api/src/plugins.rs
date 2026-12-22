@@ -58,11 +58,12 @@ pub(crate) struct PluginSeamView {
     pub default_plugin_id: &'static str,
 }
 
-const BUILTIN_SEAMS: [(&str, &str); 4] = [
+const BUILTIN_SEAMS: [(&str, &str); 5] = [
     ("payment", "builtin.payment.manual"),
     ("fulfillment", "builtin.fulfillment.manual"),
     ("tax", "builtin.tax.manual"),
     ("auth", "builtin.auth.email_password"),
+    ("notification", "builtin.notification.log"),
 ];
 
 #[derive(Debug, Serialize)]

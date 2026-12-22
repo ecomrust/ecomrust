@@ -40,6 +40,8 @@ pub enum PluginKind {
     Tax,
     /// Authentication identity-proof seam.
     Auth,
+    /// Notification delivery seam.
+    Notification,
 }
 
 impl PluginKind {
@@ -51,6 +53,7 @@ impl PluginKind {
             Self::Fulfillment => "fulfillment",
             Self::Tax => "tax",
             Self::Auth => "auth",
+            Self::Notification => "notification",
         }
     }
 
@@ -62,6 +65,7 @@ impl PluginKind {
             "fulfillment" => Some(Self::Fulfillment),
             "tax" => Some(Self::Tax),
             "auth" => Some(Self::Auth),
+            "notification" => Some(Self::Notification),
             _ => None,
         }
     }
@@ -99,6 +103,21 @@ impl Capability {
             Self::ReadOrder => "read_order",
             Self::EmitAudit => "emit_audit",
             Self::Clock => "clock",
+        }
+    }
+
+    /// Parses a canonical capability wire name.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "raw_sql" => Some(Self::RawSql),
+            "ambient_network" => Some(Self::AmbientNetwork),
+            "http_outbound" => Some(Self::HttpOutbound),
+            "read_catalog" => Some(Self::ReadCatalog),
+            "read_order" => Some(Self::ReadOrder),
+            "emit_audit" => Some(Self::EmitAudit),
+            "clock" => Some(Self::Clock),
+            _ => None,
         }
     }
 
