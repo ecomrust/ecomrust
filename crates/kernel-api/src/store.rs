@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
@@ -109,4 +109,64 @@ fn public_products(
             }
         })
         .collect()
+}
+
+/// `GET /v1/store/products/{id}` — one active product, with no session check.
+pub(crate) async fn get_public_product_route(
+    State(state): State<AppState>,
+    Path(product_id): Path<Uuid>,
+) -> Response {
+    let mut tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let product = match tx.find_product(product_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            let _ = tx.commit().await;
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to load public product");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let variants = match tx.list_product_variants(product_id).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to load public product variants");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let _ = tx.commit().await;
+
+    let product_price = product.price_minor;
+    let mut active_variants: Vec<ProductVariantRow> = variants
+        .into_iter()
+        .filter(|variant| variant.active)
+        .collect();
+    active_variants.sort_by_key(|variant| variant.id);
+
+    (
+        StatusCode::OK,
+        Json(PublicProductView {
+            id: product.id,
+            vendor_id: product.vendor_id,
+            title: product.title,
+            currency: product.currency,
+            price_minor: product.price_minor,
+            variants: active_variants
+                .into_iter()
+                .map(|variant| PublicVariantView {
+                    id: variant.id,
+                    size: variant.size,
+                    color: variant.color,
+                    price_minor: variant.price_minor.unwrap_or(product_price),
+                })
+                .collect(),
+        }),
+    )
+        .into_response()
 }

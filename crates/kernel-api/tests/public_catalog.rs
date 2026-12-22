@@ -492,3 +492,102 @@ async fn list_has_no_media_field() {
         "public product has no media key"
     );
 }
+
+#[tokio::test]
+async fn get_active_product() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.read", "catalog.write"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Read Stall").await;
+
+    let created = oneshot(
+        &store,
+        "POST",
+        "/v1/products",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor,
+                "sku": "SKU-FAKE-READ-001",
+                "title": "Fake Read Shirt",
+                "currency": "USD",
+                "price_minor": 2200,
+                "variants": [
+                    {
+                        "sku": "SKU-FAKE-READ-001-M-BLUE",
+                        "size": "M",
+                        "color": "Blue",
+                        "price_minor": 2400
+                    },
+                    {
+                        "sku": "SKU-FAKE-READ-001-L-BLUE",
+                        "size": "L",
+                        "color": "Blue"
+                    }
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let created_body: Value = serde_json::from_slice(&created.body).expect("created product");
+    let product_id = created_body["id"].as_str().expect("product id");
+    let created_variants = created_body["variants"]
+        .as_array()
+        .expect("created variants");
+    let priced = created_variants
+        .iter()
+        .find(|variant| variant["sku"] == "SKU-FAKE-READ-001-M-BLUE")
+        .expect("priced variant");
+    let inherited = created_variants
+        .iter()
+        .find(|variant| variant["sku"] == "SKU-FAKE-READ-001-L-BLUE")
+        .expect("null price variant");
+    let priced_id = priced["id"].as_str().expect("priced id").to_owned();
+    let inherited_id = inherited["id"].as_str().expect("inherited id").to_owned();
+    let mut expected_ids = vec![priced_id.clone(), inherited_id.clone()];
+    expected_ids.sort();
+
+    let path = format!("/v1/store/products/{product_id}");
+    let shown = oneshot(&store, "GET", &path, None, None).await;
+    assert_eq!(shown.status, 200);
+    let product: Value = serde_json::from_slice(&shown.body).expect("public product json");
+    assert_public_product_fields(&product);
+    assert_eq!(product["id"], product_id);
+    assert_eq!(product["vendor_id"], vendor.to_string());
+    assert_eq!(product["title"], "Fake Read Shirt");
+    assert_eq!(product["currency"], "USD");
+    assert_eq!(product["price_minor"], 2200);
+
+    let variants = product["variants"].as_array().expect("public variants");
+    let variant_ids: Vec<&str> = variants
+        .iter()
+        .map(|variant| variant["id"].as_str().expect("variant id"))
+        .collect();
+    assert_eq!(
+        variant_ids,
+        expected_ids.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+
+    let public_priced = variants
+        .iter()
+        .find(|variant| variant["id"] == priced_id)
+        .expect("public priced variant");
+    assert_eq!(public_priced["price_minor"], 2400);
+    assert_eq!(public_priced["size"], "M");
+    assert_eq!(public_priced["color"], "Blue");
+
+    let public_inherited = variants
+        .iter()
+        .find(|variant| variant["id"] == inherited_id)
+        .expect("public inherited variant");
+    assert_eq!(public_inherited["price_minor"], 2200);
+    assert_eq!(public_inherited["size"], "L");
+
+    let with_cookie = oneshot(&store, "GET", &path, Some(&cookie), None).await;
+    assert_eq!(with_cookie.status, 200);
+    let cookie_product: Value =
+        serde_json::from_slice(&with_cookie.body).expect("cookie public product");
+    assert_public_product_fields(&cookie_product);
+    assert_eq!(cookie_product["id"], product_id);
+}
