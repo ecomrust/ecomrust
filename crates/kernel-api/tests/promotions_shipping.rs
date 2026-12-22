@@ -982,3 +982,143 @@ async fn draft_replace_and_place_keep_promotion_and_shipping() {
     assert_eq!(placed_body["tax_minor"], 200);
     assert_eq!(placed_body["total_minor"], 2200);
 }
+
+#[tokio::test]
+async fn draft_currency_change_drops_mismatched_shipping() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Currency Change Vendor").await;
+    let (product_id, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor, "SKU-DRAFT-USD", 2000).await;
+    let euro: Value = serde_json::from_slice(
+        &oneshot(
+            &store,
+            "POST",
+            "/v1/products",
+            Some(&cookie),
+            Some(
+                &json!({
+                    "vendor_id": vendor,
+                    "sku": "SKU-DRAFT-EUR",
+                    "title": "Fake euro product",
+                    "currency": "EUR",
+                    "price_minor": 2000
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    let euro_id = euro["id"].as_str().expect("euro id").to_owned();
+    let inv = oneshot(
+        &store,
+        "PUT",
+        &format!("/v1/inventory/{warehouse_id}/{euro_id}"),
+        Some(&cookie),
+        Some(&json!({ "on_hand": 10 }).to_string()),
+    )
+    .await;
+    assert_eq!(inv.status, 200);
+
+    let draft = oneshot(
+        &store,
+        "POST",
+        "/v1/order-drafts",
+        Some(&cookie),
+        Some(&json!({"vendor_id": vendor, "idempotency_key": "draft-currency-1"}).to_string()),
+    )
+    .await;
+    assert_eq!(draft.status, 201);
+    let draft_body: Value = serde_json::from_slice(&draft.body).expect("json");
+    let draft_id = draft_body["id"].as_str().expect("draft id").to_owned();
+
+    let lined = oneshot(
+        &store,
+        "PUT",
+        &format!("/v1/order-drafts/{draft_id}"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "lines": [{
+                    "product_id": product_id,
+                    "warehouse_id": warehouse_id,
+                    "quantity": 1
+                }]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(lined.status, 200);
+
+    assert_eq!(
+        create_promotion(&store, &cookie, vendor, "SAVE500", "fixed", 500, true)
+            .await
+            .status,
+        201
+    );
+    assert_eq!(
+        create_rate(&store, &cookie, vendor, "STANDARD", 500, "USD", true)
+            .await
+            .status,
+        201
+    );
+    assert_eq!(
+        apply_code(&store, &cookie, &draft_id, "SAVE500")
+            .await
+            .status,
+        200
+    );
+    let quoted = quote_method(&store, &cookie, &draft_id, "STANDARD").await;
+    assert_eq!(quoted.status, 200);
+    let quoted_body: Value = serde_json::from_slice(&quoted.body).expect("json");
+    assert_eq!(quoted_body["currency"], "USD");
+    assert_eq!(quoted_body["shipping_minor"], 500);
+    assert!(quoted_body["shipping_quote_id"].is_string());
+
+    let replaced = oneshot(
+        &store,
+        "PUT",
+        &format!("/v1/order-drafts/{draft_id}"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "lines": [{
+                    "product_id": euro_id,
+                    "warehouse_id": warehouse_id,
+                    "quantity": 1
+                }]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(replaced.status, 200);
+    let replaced_body: Value = serde_json::from_slice(&replaced.body).expect("json");
+    assert_eq!(replaced_body["currency"], "EUR");
+    assert_eq!(replaced_body["subtotal_minor"], 2000);
+    assert_eq!(replaced_body["tax_minor"], 200);
+    assert_eq!(replaced_body["discount_minor"], 500);
+    assert_eq!(replaced_body["shipping_minor"], 0);
+    assert!(replaced_body["shipping_quote_id"].is_null());
+    assert_eq!(replaced_body["total_minor"], 1700);
+
+    let placed = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/order-drafts/{draft_id}/place"),
+        Some(&cookie),
+        Some(&json!({ "idempotency_key": "place-currency-1" }).to_string()),
+    )
+    .await;
+    assert_eq!(placed.status, 200);
+    let placed_body: Value = serde_json::from_slice(&placed.body).expect("json");
+    assert_eq!(placed_body["state"], "pending");
+    assert_eq!(placed_body["currency"], "EUR");
+    assert_eq!(placed_body["shipping_minor"], 0);
+    assert!(placed_body["shipping_quote_id"].is_null());
+    assert_eq!(placed_body["discount_minor"], 500);
+    assert_eq!(placed_body["total_minor"], 1700);
+}
