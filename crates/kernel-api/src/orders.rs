@@ -21,6 +21,17 @@ use crate::catalog::{
     authorize_user, require_order_write,
 };
 
+fn same_line_set(left: &[Uuid], right: &[Uuid]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut left = left.to_vec();
+    let mut right = right.to_vec();
+    left.sort_unstable();
+    right.sort_unstable();
+    left == right
+}
+
 pub(crate) fn error_response(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
@@ -971,6 +982,10 @@ pub async fn fulfill_lines_route(
     if req.line_ids.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "line_ids must not be empty");
     }
+    let mut seen = std::collections::BTreeSet::new();
+    if req.line_ids.iter().any(|line_id| !seen.insert(*line_id)) {
+        return error_response(StatusCode::BAD_REQUEST, "line_ids must be unique");
+    }
 
     let mut tx = match state.store().begin().await {
         Ok(t) => t,
@@ -998,6 +1013,38 @@ pub async fn fulfill_lines_route(
             StatusCode::CONFLICT,
             &format!("cannot fulfill lines from state '{}'", current.state),
         );
+    }
+
+    match tx.find_order_fulfillment(current.id, idempotency_key).await {
+        Ok(Some(stored)) => {
+            if !same_line_set(&stored, &req.line_ids) {
+                let _ = tx.rollback().await;
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "idempotency key was used with a different line set",
+                );
+            }
+            let lines = match tx.list_order_lines(current.id).await {
+                Ok(lines) => lines,
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+                }
+            };
+            if let Err(e) = tx.rollback().await {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
+            return (
+                StatusCode::OK,
+                Json(OrderResponse::from(current).with_lines(lines)),
+            )
+                .into_response();
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
     }
 
     let lines = match tx.list_order_lines(current.id).await {
@@ -1035,7 +1082,7 @@ pub async fn fulfill_lines_route(
         };
         if line.fulfillment_state != "open" {
             let _ = tx.rollback().await;
-            return error_response(StatusCode::CONFLICT, "line is already fulfilled");
+            return error_response(StatusCode::CONFLICT, "line is not open");
         }
     }
 

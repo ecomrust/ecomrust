@@ -2659,3 +2659,430 @@ async fn vendor_bound_staff_with_order_write_fulfill_a_line_on_that_vendor_order
         "open"
     );
 }
+
+async fn post_fulfillments(
+    store: &storage_postgres::PgStore,
+    cookie: &str,
+    order_id: &str,
+    fulfillment_ref: &str,
+    line_ids: Value,
+    idempotency_key: &str,
+) -> common::Call {
+    oneshot(
+        store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfillments"),
+        Some(cookie),
+        Some(
+            &json!({
+                "fulfillment_ref": fulfillment_ref,
+                "line_ids": line_ids,
+                "idempotency_key": idempotency_key
+            })
+            .to_string(),
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn fulfillments_reject_empty_unknown_duplicate_and_closed_lines() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Line Reject Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-RJ-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-RJ-002", 8).await;
+
+    let draft = create_draft(&store, &cookie, vendor, "draft-reject-lines").await;
+    let draft_id = draft["id"].as_str().expect("draft id").to_owned();
+    let draft_reject = post_fulfillments(
+        &store,
+        &cookie,
+        &draft_id,
+        "MANUAL-DRAFT",
+        json!([Uuid::now_v7()]),
+        "reject-draft",
+    )
+    .await;
+    assert_eq!(
+        draft_reject.status, 409,
+        "draft orders must not fulfill lines"
+    );
+
+    let placed = put_lines(
+        &store,
+        &cookie,
+        &draft_id,
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    assert_eq!(placed.status, 200);
+    assert_eq!(
+        place_draft(&store, &cookie, &draft_id, "place-reject-lines")
+            .await
+            .status,
+        200
+    );
+    let pending = read_order_as_hq(&store, &cookie, &draft_id).await;
+    assert_eq!(pending["state"], "pending");
+    let pending_line = pending["lines"][0]["id"].as_str().expect("pending line");
+    let pending_reject = post_fulfillments(
+        &store,
+        &cookie,
+        &draft_id,
+        "MANUAL-PENDING",
+        json!([pending_line]),
+        "reject-pending",
+    )
+    .await;
+    assert_eq!(
+        pending_reject.status, 409,
+        "pending orders must not fulfill lines"
+    );
+
+    let authorized = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{draft_id}/authorize"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "payment_ref": "AUTH-reject",
+                "idempotency_key": "auth-reject"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(authorized.status, 200);
+    let authorized_reject = post_fulfillments(
+        &store,
+        &cookie,
+        &draft_id,
+        "MANUAL-AUTH",
+        json!([pending_line]),
+        "reject-authorized",
+    )
+    .await;
+    assert_eq!(
+        authorized_reject.status, 409,
+        "authorized orders must not fulfill lines"
+    );
+
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-reject-paid",
+        "place-reject-paid",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+    let line_b = line_by_warehouse(&paid, &warehouse_b)["id"]
+        .as_str()
+        .expect("line b")
+        .to_owned();
+
+    let empty = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-EMPTY",
+        json!([]),
+        "reject-empty",
+    )
+    .await;
+    assert_eq!(empty.status, 400, "empty line_ids must be rejected");
+
+    let unknown = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-UNKNOWN",
+        json!([Uuid::now_v7()]),
+        "reject-unknown",
+    )
+    .await;
+    assert_eq!(unknown.status, 422, "unknown line id must be rejected");
+
+    let duplicate = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-DUP",
+        json!([line_a, line_a]),
+        "reject-dup",
+    )
+    .await;
+    assert_eq!(duplicate.status, 400, "duplicate line ids must be rejected");
+
+    let first = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-FIRST",
+        json!([line_a]),
+        "reject-first",
+    )
+    .await;
+    assert_eq!(first.status, 200);
+    let again = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-AGAIN",
+        json!([line_a]),
+        "reject-again",
+    )
+    .await;
+    assert_eq!(
+        again.status, 409,
+        "a fulfilled line with a new key must conflict"
+    );
+
+    storage_postgres::sqlx::query(
+        "UPDATE order_lines SET fulfillment_state = 'cancelled' WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&line_b).expect("line b uuid"))
+    .execute(store.pool())
+    .await
+    .expect("cancelled line state");
+    let cancelled_line = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-CANCELLED-LINE",
+        json!([line_b]),
+        "reject-cancelled-line",
+    )
+    .await;
+    assert_eq!(cancelled_line.status, 409, "a cancelled line must conflict");
+
+    let after = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(
+        line_by_warehouse(&after, &warehouse_a)["fulfillment_state"],
+        "fulfilled"
+    );
+}
+
+#[tokio::test]
+async fn fulfillments_replay_the_same_key_and_reject_a_changed_line_set() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Line Replay Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-RP-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-RP-002", 8).await;
+
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-replay-1",
+        "place-replay-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+    let line_b = line_by_warehouse(&paid, &warehouse_b)["id"]
+        .as_str()
+        .expect("line b")
+        .to_owned();
+
+    let first = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-REPLAY",
+        json!([line_a]),
+        "replay-key",
+    )
+    .await;
+    assert_eq!(first.status, 200);
+
+    let same = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-REPLAY",
+        json!([line_a]),
+        "replay-key",
+    )
+    .await;
+    assert_eq!(
+        same.status, 200,
+        "same key and same line set must return the current order"
+    );
+    let replayed: Value = serde_json::from_slice(&same.body).expect("replay json");
+    assert_eq!(
+        line_by_warehouse(&replayed, &warehouse_a)["fulfillment_state"],
+        "fulfilled"
+    );
+    assert_eq!(
+        line_by_warehouse(&replayed, &warehouse_b)["fulfillment_state"],
+        "open"
+    );
+
+    let reversed = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-REPLAY",
+        json!([line_a]),
+        "replay-key",
+    )
+    .await;
+    assert_eq!(reversed.status, 200);
+
+    let changed = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-REPLAY",
+        json!([line_b]),
+        "replay-key",
+    )
+    .await;
+    assert_eq!(
+        changed.status, 409,
+        "same key and a different line set must conflict"
+    );
+    let after = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(
+        line_by_warehouse(&after, &warehouse_b)["fulfillment_state"],
+        "open"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_and_fulfilled_orders_reject_line_fulfillment() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Closed Order Vendor").await;
+    let (product_id, warehouse_id) = seed_catalog(&store, &cookie, vendor, "SKU-CL-001", 8).await;
+
+    let draft = create_draft(&store, &cookie, vendor, "draft-closed-cancel").await;
+    let cancel_id = draft["id"].as_str().expect("draft id").to_owned();
+    assert_eq!(
+        put_lines(
+            &store,
+            &cookie,
+            &cancel_id,
+            json!([{"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 1}]),
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        place_draft(&store, &cookie, &cancel_id, "place-closed-cancel")
+            .await
+            .status,
+        200
+    );
+    let pending = read_order_as_hq(&store, &cookie, &cancel_id).await;
+    let cancel_line = pending["lines"][0]["id"].as_str().expect("line").to_owned();
+    let cancelled = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{cancel_id}/cancel"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(cancelled.status, 200);
+    let cancelled_reject = post_fulfillments(
+        &store,
+        &cookie,
+        &cancel_id,
+        "MANUAL-CANCELLED",
+        json!([cancel_line]),
+        "reject-cancelled-order",
+    )
+    .await;
+    assert_eq!(
+        cancelled_reject.status, 409,
+        "cancelled orders must not fulfill lines"
+    );
+
+    let (fulfilled_id, fulfilled_paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-closed-fulfilled",
+        "place-closed-fulfilled",
+        json!([{"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 1}]),
+    )
+    .await;
+    let fulfilled_line = fulfilled_paid["lines"][0]["id"]
+        .as_str()
+        .expect("fulfilled line")
+        .to_owned();
+    let whole = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{fulfilled_id}/fulfill"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "fulfillment_ref": "MANUAL-WHOLE",
+                "idempotency_key": "whole-closed"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(whole.status, 200, "compatibility fulfill must succeed");
+    let fulfilled_reject = post_fulfillments(
+        &store,
+        &cookie,
+        &fulfilled_id,
+        "MANUAL-AFTER",
+        json!([fulfilled_line]),
+        "reject-fulfilled-order",
+    )
+    .await;
+    assert_eq!(
+        fulfilled_reject.status, 409,
+        "fulfilled orders must not fulfill lines"
+    );
+
+    let (one_id, one_paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-one-line",
+        "place-one-line",
+        json!([{"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 1}]),
+    )
+    .await;
+    let one_line = one_paid["lines"][0]["id"].as_str().expect("one line");
+    let one = post_fulfillments(
+        &store,
+        &cookie,
+        &one_id,
+        "MANUAL-ONE",
+        json!([one_line]),
+        "one-line-name",
+    )
+    .await;
+    assert_eq!(
+        one.status, 200,
+        "a one-line paid order can name that single line"
+    );
+}
