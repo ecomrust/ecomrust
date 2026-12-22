@@ -154,6 +154,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/orders/{id}/fulfillments",
             post(orders::fulfill_lines_route),
         )
+        .route("/v1/orders/{id}/returns", post(orders::return_line_route))
         .route("/v1/orders/{id}/cancel", post(orders::cancel_order_route))
         .route("/v1/outbox", get(orders::list_outbox_route))
         .route("/v1/audit", get(orders::list_audit_route))

@@ -4239,3 +4239,388 @@ async fn compatibility_fulfill_replay_returns_the_closed_lines() {
         "MANUAL-COMPAT-REPLAY"
     );
 }
+
+#[tokio::test]
+async fn headquarters_return_of_one_paid_line_restocks_and_leaves_sale_totals() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Return Tracer Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-RT-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-RT-002", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-return-tracer-1",
+        "place-return-tracer-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 2},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+    let stock_a = stock_levels(&store, &cookie, &warehouse_a, &product_a).await;
+    let stock_b = stock_levels(&store, &cookie, &warehouse_b, &product_b).await;
+    let total = paid["total_minor"].clone();
+    let discount = paid["discount_minor"].clone();
+    let shipping = paid["shipping_minor"].clone();
+
+    let returned = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/returns"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "line_id": line_a,
+                "idempotency_key": "return-tracer-1"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(returned.status, 200, "one paid line must return");
+    let body: Value = serde_json::from_slice(&returned.body).expect("return json");
+    assert_eq!(body["state"], "paid");
+    assert_eq!(body["total_minor"], total);
+    assert_eq!(body["discount_minor"], discount);
+    assert_eq!(body["shipping_minor"], shipping);
+    assert_eq!(body["refunded_minor"], 0);
+    let returns = body["returns"].as_array().expect("returns");
+    assert_eq!(returns.len(), 1);
+    assert_eq!(returns[0]["line_id"], line_a);
+    assert_eq!(returns[0]["refund_minor"], 0);
+
+    let after_a = stock_levels(&store, &cookie, &warehouse_a, &product_a).await;
+    assert_eq!(
+        after_a.0,
+        stock_a.0 + 2,
+        "return restocks the line quantity"
+    );
+    assert_eq!(after_a.1, stock_a.1, "restock leaves reserved unchanged");
+    assert_eq!(
+        stock_levels(&store, &cookie, &warehouse_b, &product_b).await,
+        stock_b
+    );
+
+    let fetched = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(fetched["returns"].as_array().expect("returns").len(), 1);
+    assert_eq!(fetched["refunded_minor"], 0);
+
+    let outbox: Value = serde_json::from_slice(
+        &oneshot(&store, "GET", "/v1/outbox", Some(&cookie), None)
+            .await
+            .body,
+    )
+    .expect("outbox json");
+    assert!(
+        outbox_topics(&outbox)
+            .iter()
+            .any(|topic| topic == "order.returned"),
+        "a return appends order.returned"
+    );
+}
+
+async fn post_return(
+    store: &storage_postgres::PgStore,
+    cookie: &str,
+    order_id: &str,
+    line_id: &str,
+    key: &str,
+    refund_minor: Option<i64>,
+) -> common::Call {
+    let mut body = json!({
+        "line_id": line_id,
+        "idempotency_key": key
+    });
+    if let Some(amount) = refund_minor {
+        body["refund_minor"] = json!(amount);
+    }
+    oneshot(
+        store,
+        "POST",
+        &format!("/v1/orders/{order_id}/returns"),
+        Some(cookie),
+        Some(&body.to_string()),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn refund_within_captured_amount_is_recorded_and_over_capture_changes_nothing() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Refund Cap Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-RF-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-RF-002", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-refund-cap-1",
+        "place-refund-cap-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+    let line_b = line_by_warehouse(&paid, &warehouse_b)["id"]
+        .as_str()
+        .expect("line b")
+        .to_owned();
+    let total = paid["total_minor"].as_i64().expect("total");
+    let partial = total - 1;
+    let stock_b = stock_levels(&store, &cookie, &warehouse_b, &product_b).await;
+
+    let first = post_return(
+        &store,
+        &cookie,
+        &order_id,
+        &line_a,
+        "refund-cap-1",
+        Some(partial),
+    )
+    .await;
+    assert_eq!(
+        first.status, 200,
+        "a refund within the captured amount must record"
+    );
+    let recorded: Value = serde_json::from_slice(&first.body).expect("refund json");
+    assert_eq!(recorded["refunded_minor"], partial);
+    assert_eq!(recorded["total_minor"], total);
+
+    let replay = post_return(
+        &store,
+        &cookie,
+        &order_id,
+        &line_a,
+        "refund-cap-1",
+        Some(partial),
+    )
+    .await;
+    assert_eq!(replay.status, 200, "the same return key must replay");
+    let replayed: Value = serde_json::from_slice(&replay.body).expect("replay json");
+    assert_eq!(replayed["refunded_minor"], partial);
+
+    let changed = post_return(&store, &cookie, &order_id, &line_a, "refund-cap-1", Some(1)).await;
+    assert_eq!(
+        changed.status, 409,
+        "the same key with a different refund must conflict"
+    );
+
+    let over = post_return(&store, &cookie, &order_id, &line_b, "refund-cap-2", Some(2)).await;
+    assert_eq!(
+        over.status, 422,
+        "a refund above the remaining captured amount must be rejected"
+    );
+    assert_eq!(
+        stock_levels(&store, &cookie, &warehouse_b, &product_b).await,
+        stock_b
+    );
+    let after = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(after["refunded_minor"], partial);
+    assert_eq!(after["returns"].as_array().expect("returns").len(), 1);
+
+    let zero = post_return(&store, &cookie, &order_id, &line_b, "refund-cap-0", Some(0)).await;
+    assert_eq!(zero.status, 400, "a present refund of 0 must be rejected");
+
+    let outbox: Value = serde_json::from_slice(
+        &oneshot(&store, "GET", "/v1/outbox", Some(&cookie), None)
+            .await
+            .body,
+    )
+    .expect("outbox json");
+    assert!(
+        outbox_topics(&outbox)
+            .iter()
+            .any(|topic| topic == "order.refunded"),
+        "a recorded refund appends order.refunded"
+    );
+}
+
+#[tokio::test]
+async fn fulfilled_line_returns_once_and_pending_order_rejects_return() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Fulfilled Return Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-FR-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-FR-002", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-fulfilled-return-1",
+        "place-fulfilled-return-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+    let line_b = line_by_warehouse(&paid, &warehouse_b)["id"]
+        .as_str()
+        .expect("line b")
+        .to_owned();
+    let fulfill = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfill"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "fulfillment_ref": "MANUAL-RETURN",
+                "idempotency_key": "fulfill-before-return"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(fulfill.status, 200);
+    let stock_a = stock_levels(&store, &cookie, &warehouse_a, &product_a).await;
+
+    let returned = post_return(
+        &store,
+        &cookie,
+        &order_id,
+        &line_a,
+        "fulfilled-return-1",
+        None,
+    )
+    .await;
+    assert_eq!(returned.status, 200, "a fulfilled line must return");
+    let body: Value = serde_json::from_slice(&returned.body).expect("return json");
+    assert_eq!(body["state"], "fulfilled");
+    let after = stock_levels(&store, &cookie, &warehouse_a, &product_a).await;
+    assert_eq!(after.0, stock_a.0 + 1);
+
+    let again = post_return(
+        &store,
+        &cookie,
+        &order_id,
+        &line_a,
+        "fulfilled-return-2",
+        None,
+    )
+    .await;
+    assert_eq!(again.status, 409, "a line may be returned once");
+    assert_eq!(
+        stock_levels(&store, &cookie, &warehouse_a, &product_a).await,
+        after
+    );
+
+    let draft = create_draft(&store, &cookie, vendor, "draft-return-pending-1").await;
+    let pending_id = draft["id"].as_str().expect("draft id").to_owned();
+    let replaced = put_lines(
+        &store,
+        &cookie,
+        &pending_id,
+        json!([{"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}]),
+    )
+    .await;
+    assert_eq!(replaced.status, 200);
+    let placed = place_draft(&store, &cookie, &pending_id, "place-return-pending-1").await;
+    assert_eq!(placed.status, 200);
+    let pending: Value = serde_json::from_slice(&placed.body).expect("placed json");
+    let pending_line = pending["lines"][0]["id"].as_str().expect("pending line");
+    let stock_b = stock_levels(&store, &cookie, &warehouse_b, &product_b).await;
+    let rejected = post_return(
+        &store,
+        &cookie,
+        &pending_id,
+        pending_line,
+        "pending-return-1",
+        None,
+    )
+    .await;
+    assert_eq!(rejected.status, 409, "a pending order cannot be returned");
+    assert_eq!(
+        stock_levels(&store, &cookie, &warehouse_b, &product_b).await,
+        stock_b
+    );
+    let _ = line_b;
+}
+
+#[tokio::test]
+async fn warehouse_staff_return_only_lines_in_their_binding() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Warehouse Return Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-WR-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-WR-002", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-warehouse-return-1",
+        "place-warehouse-return-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+    let line_b = line_by_warehouse(&paid, &warehouse_b)["id"]
+        .as_str()
+        .expect("line b")
+        .to_owned();
+    let staff_a = warehouse_staff_cookie(
+        &store,
+        &cookie,
+        &warehouse_a,
+        &["order.write", "order.read"],
+    )
+    .await;
+    let stock_b = stock_levels(&store, &cookie, &warehouse_b, &product_b).await;
+
+    let own = post_return(
+        &store,
+        &staff_a,
+        &order_id,
+        &line_a,
+        "warehouse-return-1",
+        None,
+    )
+    .await;
+    assert_eq!(own.status, 200, "warehouse staff may return their own line");
+    let own_body: Value = serde_json::from_slice(&own.body).expect("warehouse return json");
+    let visible = own_body["returns"].as_array().expect("returns");
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0]["line_id"], line_a);
+
+    let other = post_return(
+        &store,
+        &staff_a,
+        &order_id,
+        &line_b,
+        "warehouse-return-2",
+        None,
+    )
+    .await;
+    assert_eq!(
+        other.status, 403,
+        "a line outside the warehouse binding is forbidden"
+    );
+    assert_eq!(
+        stock_levels(&store, &cookie, &warehouse_b, &product_b).await,
+        stock_b
+    );
+    let after = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(after["returns"].as_array().expect("returns").len(), 1);
+}

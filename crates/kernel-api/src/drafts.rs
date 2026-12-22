@@ -374,6 +374,7 @@ pub async fn create_draft_route(
         discount_minor: 0,
         shipping_minor: 0,
         shipping_quote_id: None,
+        refunded_minor: 0,
     };
     let created = match tx.create_order(&row).await {
         Ok(existing) if existing.id != row.id => {

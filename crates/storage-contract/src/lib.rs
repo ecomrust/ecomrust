@@ -12,7 +12,7 @@ mod port;
 pub use error::PersistError;
 pub use port::{
     ActorScope, AuditEvent, AuditRecordRow, CatalogInventoryPort, DraftOrderUpdate, IdentityPort,
-    InstalledPluginRow, InventoryLevelRow, OrderLineRow, OrderOutboxPort, OrderRow,
+    InstalledPluginRow, InventoryLevelRow, OrderLineRow, OrderOutboxPort, OrderReturnRow, OrderRow,
     OrderTransition, OutboxEventRow, PluginPort, ProductMediaRow, ProductRow, ProductVariantRow,
     PromotionRow, PromotionShippingPort, ReserveOutcome, ShippingQuoteRow, ShippingRateRow,
     StaffUser, StockReservationRow, StoragePort, StorageTx, UserStatus, WarehouseRow,

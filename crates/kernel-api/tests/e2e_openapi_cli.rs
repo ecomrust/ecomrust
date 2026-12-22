@@ -56,6 +56,7 @@ async fn openapi_spec_is_valid_3_1_and_lists_all_mounted_paths() {
         "/v1/orders/{id}/pay",
         "/v1/orders/{id}/fulfill",
         "/v1/orders/{id}/fulfillments",
+        "/v1/orders/{id}/returns",
         "/v1/orders/{id}/cancel",
         "/v1/order-drafts",
         "/v1/order-drafts/{id}",
@@ -91,5 +92,12 @@ async fn openapi_spec_is_valid_3_1_and_lists_all_mounted_paths() {
         fulfill_summary.contains("paid order is fulfilled")
             && fulfill_summary.contains("every still-open line is closed"),
         "published compatibility fulfill summary must say the paid order is fulfilled and every still-open line is closed: {fulfill_summary}"
+    );
+    let return_summary = doc["paths"]["/v1/orders/{id}/returns"]["post"]["summary"]
+        .as_str()
+        .expect("published return summary");
+    assert!(
+        return_summary.contains("does not call a processor"),
+        "published return summary must say the kernel does not call a processor: {return_summary}"
     );
 }

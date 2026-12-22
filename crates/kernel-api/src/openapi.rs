@@ -173,6 +173,9 @@ fn fulfillment_paths() -> Value {
             },
             "/v1/orders/{id}/fulfillments": {
                 "post": { "summary": "Fulfill the named order lines on a paid order. Body requires fulfillment_ref, line_ids, and idempotency_key. Requires order.write; warehouse staff may fulfill only lines in their warehouse binding." }
+            },
+            "/v1/orders/{id}/returns": {
+                "post": { "summary": "Return one paid or fulfilled order line and restock it. Optional refund_minor is recorded by the kernel and does not call a processor. A refund above the remaining captured amount is rejected." }
             }
     })
 }

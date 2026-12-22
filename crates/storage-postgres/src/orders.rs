@@ -2,8 +2,8 @@
 
 use sqlx::Row;
 use storage_contract::{
-    AuditRecordRow, DraftOrderUpdate, OrderLineRow, OrderOutboxPort, OrderRow, OrderTransition,
-    OutboxEventRow, PersistError,
+    AuditRecordRow, DraftOrderUpdate, OrderLineRow, OrderOutboxPort, OrderReturnRow, OrderRow,
+    OrderTransition, OutboxEventRow, PersistError,
 };
 use uuid::Uuid;
 
@@ -16,7 +16,9 @@ const ORDER_COLUMNS: &str = "id, vendor_id, warehouse_id, product_id, quantity, 
      payment_ref, fulfillment_ref, idempotency_key, \
      authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key, \
      tax_bps, place_idempotency_key, promotion_id, discount_minor, shipping_minor, \
-     shipping_quote_id";
+     shipping_quote_id, refunded_minor";
+
+const RETURN_COLUMNS: &str = "id, order_id, line_id, return_ref, refund_minor, idempotency_key";
 
 /// Shared order line projection.
 const LINE_COLUMNS: &str = "id, order_id, product_id, variant_id, warehouse_id, quantity, \
@@ -49,6 +51,18 @@ fn map_order(r: &sqlx::postgres::PgRow) -> OrderRow {
         discount_minor: r.get("discount_minor"),
         shipping_minor: r.get("shipping_minor"),
         shipping_quote_id: r.get("shipping_quote_id"),
+        refunded_minor: r.get("refunded_minor"),
+    }
+}
+
+fn map_return(r: &sqlx::postgres::PgRow) -> OrderReturnRow {
+    OrderReturnRow {
+        id: r.get("id"),
+        order_id: r.get("order_id"),
+        line_id: r.get("line_id"),
+        return_ref: r.get("return_ref"),
+        refund_minor: r.get("refund_minor"),
+        idempotency_key: r.get("idempotency_key"),
     }
 }
 
@@ -88,9 +102,9 @@ impl OrderOutboxPort for PgTx {
                     payment_ref, fulfillment_ref, idempotency_key, \
                     authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key, \
                     tax_bps, place_idempotency_key, promotion_id, discount_minor, shipping_minor, \
-                    shipping_quote_id) \
+                    shipping_quote_id, refunded_minor) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-                     $18, $19, $20, $21, $22, $23, $24) \
+                     $18, $19, $20, $21, $22, $23, $24, $25) \
              RETURNING {ORDER_COLUMNS}"
         );
         let inserted = sqlx::query(sqlx::AssertSqlSafe(insert_sql))
@@ -118,6 +132,7 @@ impl OrderOutboxPort for PgTx {
             .bind(row.discount_minor)
             .bind(row.shipping_minor)
             .bind(row.shipping_quote_id)
+            .bind(row.refunded_minor)
             .fetch_one(&mut **tx)
             .await
             .map_err(crate::error_map::map_sqlx)?;
@@ -403,6 +418,92 @@ impl OrderOutboxPort for PgTx {
         .await
         .map_err(crate::error_map::map_sqlx)?;
         Ok(())
+    }
+
+    async fn insert_order_return(&mut self, row: &OrderReturnRow) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "INSERT INTO order_returns \
+             (id, order_id, line_id, return_ref, refund_minor, idempotency_key) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(row.id)
+        .bind(row.order_id)
+        .bind(row.line_id)
+        .bind(&row.return_ref)
+        .bind(row.refund_minor)
+        .bind(&row.idempotency_key)
+        .execute(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(())
+    }
+
+    async fn find_order_return_by_key(
+        &mut self,
+        order_id: Uuid,
+        idempotency_key: &str,
+    ) -> Result<Option<OrderReturnRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let sql = format!(
+            "SELECT {RETURN_COLUMNS} FROM order_returns \
+             WHERE order_id = $1 AND idempotency_key = $2"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(order_id)
+            .bind(idempotency_key)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(crate::error_map::map_sqlx)?;
+        Ok(row.as_ref().map(map_return))
+    }
+
+    async fn find_order_return_by_line(
+        &mut self,
+        line_id: Uuid,
+    ) -> Result<Option<OrderReturnRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let sql = format!("SELECT {RETURN_COLUMNS} FROM order_returns WHERE line_id = $1");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(line_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(crate::error_map::map_sqlx)?;
+        Ok(row.as_ref().map(map_return))
+    }
+
+    async fn list_order_returns(
+        &mut self,
+        order_id: Uuid,
+    ) -> Result<Vec<OrderReturnRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let sql =
+            format!("SELECT {RETURN_COLUMNS} FROM order_returns WHERE order_id = $1 ORDER BY id");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(order_id)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(crate::error_map::map_sqlx)?;
+        Ok(rows.iter().map(map_return).collect())
+    }
+
+    async fn add_refunded_minor(
+        &mut self,
+        order_id: Uuid,
+        amount: i64,
+    ) -> Result<Option<OrderRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let sql = format!(
+            "UPDATE orders SET refunded_minor = refunded_minor + $2, updated_at = now() \
+             WHERE id = $1 RETURNING {ORDER_COLUMNS}"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(order_id)
+            .bind(amount)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(crate::error_map::map_sqlx)?;
+        Ok(row.as_ref().map(map_order))
     }
 
     async fn list_outbox_events(&mut self) -> Result<Vec<OutboxEventRow>, PersistError> {

@@ -433,6 +433,28 @@ impl CatalogInventoryPort for PgTx {
         .map_err(map_sqlx)?;
         Ok(Some(res))
     }
+
+    async fn restock_on_hand(
+        &mut self,
+        warehouse_id: Uuid,
+        product_id: Uuid,
+        quantity: i64,
+    ) -> Result<Option<InventoryLevelRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let row = sqlx::query(
+            "UPDATE inventory_levels \
+             SET on_hand = on_hand + $3, updated_at = now() \
+             WHERE warehouse_id = $1 AND product_id = $2 \
+             RETURNING warehouse_id, product_id, on_hand, reserved",
+        )
+        .bind(warehouse_id)
+        .bind(product_id)
+        .bind(quantity)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(row.as_ref().map(decode_inventory))
+    }
 }
 
 fn decode_product(row: &sqlx::postgres::PgRow) -> ProductRow {

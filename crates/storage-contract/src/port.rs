@@ -606,6 +606,16 @@ pub trait CatalogInventoryPort {
         reservation_id: Uuid,
     ) -> impl Future<Output = Result<Option<StockReservationRow>, PersistError>> + Send;
 
+    /// Adds returned units back to `on_hand` without changing `reserved`.
+    ///
+    /// Returns `Ok(None)` when the inventory row does not exist.
+    fn restock_on_hand(
+        &mut self,
+        warehouse_id: Uuid,
+        product_id: Uuid,
+        quantity: i64,
+    ) -> impl Future<Output = Result<Option<InventoryLevelRow>, PersistError>> + Send;
+
     /// Marks every active reservation whose deadline is at or before `now` as
     /// `expired` and returns its units to available stock. Returns the expired rows.
     fn expire_stale_reservations(
@@ -665,6 +675,25 @@ pub struct OrderRow {
     pub shipping_minor: i64,
     /// Chosen shipping quote UUID, when a quote is stored on the order.
     pub shipping_quote_id: Option<Uuid>,
+    /// Sum of recorded refunds in minor currency units. Sale totals stay unchanged.
+    pub refunded_minor: i64,
+}
+
+/// Persisted return of one order line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderReturnRow {
+    /// Return UUID.
+    pub id: Uuid,
+    /// Owning order UUID.
+    pub order_id: Uuid,
+    /// Returned line UUID.
+    pub line_id: Uuid,
+    /// Optional caller return reference.
+    pub return_ref: Option<String>,
+    /// Refund recorded with this return, in minor currency units.
+    pub refund_minor: i64,
+    /// Caller-supplied idempotency key for this return.
+    pub idempotency_key: String,
 }
 
 /// Persisted order line row. An order owns one or more lines.
@@ -971,6 +1000,38 @@ pub trait OrderOutboxPort {
         idempotency_key: &str,
         line_ids: &[Uuid],
     ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Inserts one line return.
+    fn insert_order_return(
+        &mut self,
+        row: &OrderReturnRow,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Loads the return stored for one order idempotency key.
+    fn find_order_return_by_key(
+        &mut self,
+        order_id: Uuid,
+        idempotency_key: &str,
+    ) -> impl Future<Output = Result<Option<OrderReturnRow>, PersistError>> + Send;
+
+    /// Loads the return stored for one line, if that line was already returned.
+    fn find_order_return_by_line(
+        &mut self,
+        line_id: Uuid,
+    ) -> impl Future<Output = Result<Option<OrderReturnRow>, PersistError>> + Send;
+
+    /// Lists returns for one order ordered by return id.
+    fn list_order_returns(
+        &mut self,
+        order_id: Uuid,
+    ) -> impl Future<Output = Result<Vec<OrderReturnRow>, PersistError>> + Send;
+
+    /// Adds `amount` to `orders.refunded_minor` and returns the updated order.
+    fn add_refunded_minor(
+        &mut self,
+        order_id: Uuid,
+        amount: i64,
+    ) -> impl Future<Output = Result<Option<OrderRow>, PersistError>> + Send;
 
     /// Lists outbox events ordered by creation time ascending.
     fn list_outbox_events(

@@ -8,8 +8,9 @@ use kernel::{Permission, ResourceRef, load_staff_scope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use storage_contract::{
-    AuditEvent, CatalogInventoryPort, OrderLineRow, OrderOutboxPort, OrderRow, OrderTransition,
-    OutboxEventRow, PromotionRow, ReserveOutcome, StockReservationRow, StoragePort, StorageTx,
+    AuditEvent, CatalogInventoryPort, OrderLineRow, OrderOutboxPort, OrderReturnRow, OrderRow,
+    OrderTransition, OutboxEventRow, PromotionRow, ReserveOutcome, StockReservationRow,
+    StoragePort, StorageTx,
 };
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -108,6 +109,20 @@ pub struct FulfillLinesRequest {
     pub idempotency_key: String,
 }
 
+/// Request payload for `POST /v1/orders/{id}/returns`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReturnLineRequest {
+    /// Line to return.
+    pub line_id: Uuid,
+    /// Required idempotency key for this return.
+    pub idempotency_key: String,
+    /// Optional refund in minor currency units. Omitted means no refund.
+    pub refund_minor: Option<i64>,
+    /// Optional return reference.
+    pub return_ref: Option<String>,
+}
+
 /// Query parameters for `GET /v1/audit`.
 #[derive(Debug, Deserialize)]
 pub struct AuditQuery {
@@ -149,12 +164,47 @@ pub struct OrderResponse {
     pub shipping_minor: i64,
     /// Chosen shipping quote UUID, when present.
     pub shipping_quote_id: Option<Uuid>,
+    /// Sum of recorded refunds in minor currency units.
+    pub refunded_minor: i64,
+    /// Line returns. Present on get and return responses; omitted elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub returns: Option<Vec<OrderReturnResponse>>,
+}
+
+/// Return JSON DTO.
+#[derive(Debug, Serialize)]
+pub struct OrderReturnResponse {
+    /// Return UUID.
+    pub id: Uuid,
+    /// Returned line UUID.
+    pub line_id: Uuid,
+    /// Optional return reference.
+    pub return_ref: Option<String>,
+    /// Refund recorded with this return, in minor currency units.
+    pub refund_minor: i64,
+}
+
+impl From<OrderReturnRow> for OrderReturnResponse {
+    fn from(row: OrderReturnRow) -> Self {
+        Self {
+            id: row.id,
+            line_id: row.line_id,
+            return_ref: row.return_ref,
+            refund_minor: row.refund_minor,
+        }
+    }
 }
 
 impl OrderResponse {
     /// Attaches the order's lines to this response.
     pub(crate) fn with_lines(mut self, lines: Vec<OrderLineRow>) -> Self {
         self.lines = Some(lines.into_iter().map(OrderLineResponse::from).collect());
+        self
+    }
+
+    /// Attaches the order's returns to this response.
+    pub(crate) fn with_returns(mut self, returns: Vec<OrderReturnRow>) -> Self {
+        self.returns = Some(returns.into_iter().map(OrderReturnResponse::from).collect());
         self
     }
 }
@@ -222,6 +272,8 @@ impl From<OrderRow> for OrderResponse {
             discount_minor: r.discount_minor,
             shipping_minor: r.shipping_minor,
             shipping_quote_id: r.shipping_quote_id,
+            refunded_minor: r.refunded_minor,
+            returns: None,
         }
     }
 }
@@ -440,6 +492,7 @@ pub async fn create_order_route(
         discount_minor: 0,
         shipping_minor: 0,
         shipping_quote_id: None,
+        refunded_minor: 0,
     };
 
     let created = match tx.create_order(&order_row).await {
@@ -632,10 +685,21 @@ pub async fn get_order_route(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
+    let returns = match tx.list_order_returns(row.id).await {
+        Ok(returns) => returns,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
     let _ = tx.commit().await;
     (
         StatusCode::OK,
-        Json(OrderResponse::from(row).with_lines(lines)),
+        Json(
+            OrderResponse::from(row)
+                .with_lines(lines)
+                .with_returns(returns),
+        ),
     )
         .into_response()
 }
@@ -1332,6 +1396,301 @@ pub async fn fulfill_lines_route(
     (
         StatusCode::OK,
         Json(OrderResponse::from(order).with_lines(visible)),
+    )
+        .into_response()
+}
+
+/// Returns one paid or fulfilled order line, restocks it, and records an optional refund.
+pub async fn return_line_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ReturnLineRequest>,
+) -> Response {
+    let actor_id = match authenticate_session(&state, &headers).await {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let idempotency_key = match validate_non_empty(&req.idempotency_key, "idempotency_key") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let return_ref = match req.return_ref.as_deref() {
+        Some(raw) => match validate_non_empty(raw, "return_ref") {
+            Ok(v) => Some(v.to_owned()),
+            Err(r) => return r,
+        },
+        None => None,
+    };
+    let refund_minor = match req.refund_minor {
+        Some(amount) if amount < 1 => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "refund_minor must be greater than 0",
+            );
+        }
+        Some(amount) => amount,
+        None => 0,
+    };
+
+    let mut tx = match state.store().begin().await {
+        Ok(t) => t,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let current = match tx.lock_order(id).await {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::NOT_FOUND, "order not found");
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    if let Err(r) = require_order_write(&state, actor_id).await {
+        let _ = tx.rollback().await;
+        return r;
+    }
+    let lines = match tx.list_order_lines(current.id).await {
+        Ok(lines) => lines,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+
+    match tx
+        .find_order_return_by_key(current.id, idempotency_key)
+        .await
+    {
+        Ok(Some(stored)) => {
+            let Some(stored_line) = lines.iter().find(|line| line.id == stored.line_id) else {
+                let _ = tx.rollback().await;
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "stored return line is missing",
+                );
+            };
+            if let Err(r) = authorize_fulfillment_warehouses(
+                &state,
+                actor_id,
+                current.vendor_id,
+                &[stored_line.warehouse_id],
+            )
+            .await
+            {
+                let _ = tx.rollback().await;
+                return r;
+            }
+            let same_payload = stored.line_id == req.line_id
+                && stored.refund_minor == refund_minor
+                && stored.return_ref == return_ref;
+            if !same_payload {
+                let _ = tx.rollback().await;
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "idempotency key was already used with a different return",
+                );
+            }
+            return finish_return_response(&state, tx, actor_id, current, lines).await;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    }
+
+    if current.state != "paid" && current.state != "fulfilled" {
+        let _ = tx.rollback().await;
+        return error_response(
+            StatusCode::CONFLICT,
+            "returns require a paid or fulfilled order",
+        );
+    }
+    let Some(line) = lines.iter().find(|line| line.id == req.line_id) else {
+        let _ = tx.rollback().await;
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "line is not on this order",
+        );
+    };
+    if let Err(r) =
+        authorize_fulfillment_warehouses(&state, actor_id, current.vendor_id, &[line.warehouse_id])
+            .await
+    {
+        let _ = tx.rollback().await;
+        return r;
+    }
+    match tx.find_order_return_by_line(line.id).await {
+        Ok(Some(_)) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::CONFLICT, "line is already returned");
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    }
+    if refund_minor > 0
+        && current
+            .refunded_minor
+            .checked_add(refund_minor)
+            .is_none_or(|sum| sum > current.total_minor)
+    {
+        let _ = tx.rollback().await;
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "refund exceeds the remaining captured amount",
+        );
+    }
+
+    let warehouse_id = line.warehouse_id;
+    let product_id = line.product_id;
+    let quantity = line.quantity;
+    let line_id = line.id;
+    match tx.restock_on_hand(warehouse_id, product_id, quantity).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "inventory row is missing",
+            );
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    }
+
+    let recorded = OrderReturnRow {
+        id: Uuid::now_v7(),
+        order_id: current.id,
+        line_id,
+        return_ref: return_ref.clone(),
+        refund_minor,
+        idempotency_key: idempotency_key.to_owned(),
+    };
+    if let Err(e) = tx.insert_order_return(&recorded).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    let updated = if refund_minor > 0 {
+        match tx.add_refunded_minor(current.id, refund_minor).await {
+            Ok(Some(order)) => order,
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "order disappeared");
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
+        }
+    } else {
+        current
+    };
+
+    let actor_str = actor_id.to_string();
+    let subject_str = updated.id.to_string();
+    let returned_audit = AuditEvent {
+        actor: &actor_str,
+        action: "order.returned",
+        subject: Some(&subject_str),
+        payload: None,
+    };
+    if let Err(e) = tx.insert_audit(&returned_audit).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    let returned_event = OutboxEventRow {
+        id: Uuid::now_v7(),
+        topic: "order.returned".to_owned(),
+        payload: json!({
+            "order_id": updated.id,
+            "line_id": line_id,
+            "return_id": recorded.id,
+        }),
+    };
+    if let Err(e) = tx.append_outbox_event(&returned_event).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    if refund_minor > 0 {
+        let refund_audit = AuditEvent {
+            actor: &actor_str,
+            action: "order.refund_recorded",
+            subject: Some(&subject_str),
+            payload: None,
+        };
+        if let Err(e) = tx.insert_audit(&refund_audit).await {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+        let refund_event = OutboxEventRow {
+            id: Uuid::now_v7(),
+            topic: "order.refunded".to_owned(),
+            payload: json!({
+                "order_id": updated.id,
+                "line_id": line_id,
+                "refund_minor": refund_minor,
+                "refunded_minor": updated.refunded_minor,
+            }),
+        };
+        if let Err(e) = tx.append_outbox_event(&refund_event).await {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    }
+
+    finish_return_response(&state, tx, actor_id, updated, lines).await
+}
+
+async fn finish_return_response<T>(
+    state: &AppState,
+    mut tx: T,
+    actor_id: Uuid,
+    order: OrderRow,
+    lines: Vec<OrderLineRow>,
+) -> Response
+where
+    T: OrderOutboxPort + StorageTx,
+{
+    let returns = match tx.list_order_returns(order.id).await {
+        Ok(returns) => returns,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    let visible_lines =
+        match lines_for_fulfillment_response(state, actor_id, order.vendor_id, lines.clone()).await
+        {
+            Ok(lines) => lines,
+            Err(response) => {
+                let _ = tx.rollback().await;
+                return response;
+            }
+        };
+    let visible_ids: std::collections::BTreeSet<Uuid> =
+        visible_lines.iter().map(|line| line.id).collect();
+    let visible_returns = returns
+        .into_iter()
+        .filter(|row| visible_ids.contains(&row.line_id))
+        .collect();
+    if let Err(e) = tx.commit().await {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    (
+        StatusCode::OK,
+        Json(
+            OrderResponse::from(order)
+                .with_lines(visible_lines)
+                .with_returns(visible_returns),
+        ),
     )
         .into_response()
 }
