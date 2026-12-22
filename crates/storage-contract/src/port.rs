@@ -399,6 +399,25 @@ pub struct ProductRow {
     pub active: bool,
 }
 
+/// Durable product variant row with size and color attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductVariantRow {
+    /// Variant identifier.
+    pub id: Uuid,
+    /// Owning product identifier.
+    pub product_id: Uuid,
+    /// Unique variant stock keeping unit.
+    pub sku: String,
+    /// Size label (e.g. `S`, `M`, `L`, `XL`).
+    pub size: String,
+    /// Color label (e.g. `Indigo`, `Black`).
+    pub color: String,
+    /// Optional variant price override in minor units.
+    pub price_minor: Option<i64>,
+    /// Whether the variant is active.
+    pub active: bool,
+}
+
 /// Durable warehouse row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WarehouseRow {
@@ -471,6 +490,29 @@ pub trait CatalogInventoryPort {
         &mut self,
         id: Uuid,
     ) -> impl Future<Output = Result<Option<ProductRow>, PersistError>> + Send;
+
+    /// Inserts product variants for a product inside the active transaction.
+    fn create_product_variants(
+        &mut self,
+        variants: &[ProductVariantRow],
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Lists variants for one product ordered by SKU.
+    fn list_product_variants(
+        &mut self,
+        product_id: Uuid,
+    ) -> impl Future<Output = Result<Vec<ProductVariantRow>, PersistError>> + Send;
+
+    /// Lists all product variants ordered by product_id and SKU.
+    fn list_all_product_variants(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<ProductVariantRow>, PersistError>> + Send;
+
+    /// Finds one stock reservation by id.
+    fn find_reservation(
+        &mut self,
+        reservation_id: Uuid,
+    ) -> impl Future<Output = Result<Option<StockReservationRow>, PersistError>> + Send;
 
     /// Inserts a new warehouse.
     fn create_warehouse(

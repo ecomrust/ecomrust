@@ -1,7 +1,7 @@
 use sqlx::Row;
 use storage_contract::{
-    CatalogInventoryPort, InventoryLevelRow, PersistError, ProductRow, ReserveOutcome,
-    StockReservationRow, WarehouseRow,
+    CatalogInventoryPort, InventoryLevelRow, PersistError, ProductRow, ProductVariantRow,
+    ReserveOutcome, StockReservationRow, WarehouseRow,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -54,6 +54,74 @@ impl CatalogInventoryPort for PgTx {
         Ok(row.as_ref().map(decode_product))
     }
 
+    async fn create_product_variants(
+        &mut self,
+        variants: &[ProductVariantRow],
+    ) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        for v in variants {
+            sqlx::query(
+                "INSERT INTO product_variants (id, product_id, sku, size, color, price_minor, active) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(v.id)
+            .bind(v.product_id)
+            .bind(&v.sku)
+            .bind(&v.size)
+            .bind(&v.color)
+            .bind(v.price_minor)
+            .bind(v.active)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_sqlx)?;
+        }
+        Ok(())
+    }
+
+    async fn list_product_variants(
+        &mut self,
+        product_id: Uuid,
+    ) -> Result<Vec<ProductVariantRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let rows = sqlx::query(
+            "SELECT id, product_id, sku, size, color, price_minor, active \
+             FROM product_variants WHERE product_id = $1 ORDER BY sku ASC",
+        )
+        .bind(product_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(rows.iter().map(decode_product_variant).collect())
+    }
+
+    async fn list_all_product_variants(&mut self) -> Result<Vec<ProductVariantRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let rows = sqlx::query(
+            "SELECT id, product_id, sku, size, color, price_minor, active \
+             FROM product_variants ORDER BY product_id ASC, sku ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(rows.iter().map(decode_product_variant).collect())
+    }
+
+    async fn find_reservation(
+        &mut self,
+        reservation_id: Uuid,
+    ) -> Result<Option<StockReservationRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let row = sqlx::query(
+            "SELECT id, warehouse_id, product_id, quantity, status, idempotency_key, expires_at \
+             FROM stock_reservations WHERE id = $1",
+        )
+        .bind(reservation_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(row.as_ref().map(decode_reservation))
+    }
+
     async fn create_warehouse(&mut self, row: &WarehouseRow) -> Result<(), PersistError> {
         let tx = self.tx_mut()?;
         sqlx::query(
@@ -62,6 +130,17 @@ impl CatalogInventoryPort for PgTx {
         .bind(row.id)
         .bind(row.vendor_id)
         .bind(&row.code)
+        .bind(&row.name)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        sqlx::query(
+            "INSERT INTO warehouses (id, vendor_id, name) \
+             SELECT $1, $2, $3 WHERE EXISTS (SELECT 1 FROM vendors WHERE id = $2) \
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(row.id)
+        .bind(row.vendor_id)
         .bind(&row.name)
         .execute(&mut **tx)
         .await
@@ -287,6 +366,18 @@ fn decode_product(row: &sqlx::postgres::PgRow) -> ProductRow {
         sku: row.get("sku"),
         title: row.get("title"),
         currency: row.get("currency"),
+        price_minor: row.get("price_minor"),
+        active: row.get("active"),
+    }
+}
+
+fn decode_product_variant(row: &sqlx::postgres::PgRow) -> ProductVariantRow {
+    ProductVariantRow {
+        id: row.get("id"),
+        product_id: row.get("product_id"),
+        sku: row.get("sku"),
+        size: row.get("size"),
+        color: row.get("color"),
         price_minor: row.get("price_minor"),
         active: row.get("active"),
     }
