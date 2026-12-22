@@ -11,6 +11,28 @@ fn email() -> String {
     format!("{}@example.test", common::fake_id())
 }
 
+async fn headquarters(store: &storage_postgres::PgStore, permissions: &[&str]) -> String {
+    let address = email();
+    let opened = oneshot(
+        store,
+        "POST",
+        "/v1/vendors/placeholder/employees",
+        None,
+        Some(
+            &json!({
+                "email": address,
+                "password": PASSWORD,
+                "scope": "hq",
+                "permissions": permissions,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(opened.status, 201, "headquarters account");
+    login(store, &address).await
+}
+
 async fn login(store: &storage_postgres::PgStore, address: &str) -> String {
     let response = oneshot(
         store,
@@ -89,7 +111,7 @@ async fn headquarters_creates_a_vendor_a_group_and_an_employee() {
 #[tokio::test]
 async fn non_headquarters_cannot_create_a_vendor() {
     let (store, _schema) = migrated_store().await;
-    let hq_cookie = login(&store, &email()).await;
+    let hq_cookie = headquarters(&store, &["vendor.create", "vendor_employee.create"]).await;
     let vendor = oneshot(
         &store,
         "POST",
@@ -127,7 +149,10 @@ async fn non_headquarters_cannot_create_a_vendor() {
         Some(&json!({"name": "Should Fail"}).to_string()),
     )
     .await;
-    assert_eq!(denied.status, 403, "a non-headquarters caller cannot create a vendor");
+    assert_eq!(
+        denied.status, 403,
+        "a non-headquarters caller cannot create a vendor"
+    );
 }
 
 fn json_id(body: &[u8]) -> String {

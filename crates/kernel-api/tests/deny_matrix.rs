@@ -12,6 +12,28 @@ fn email() -> String {
     format!("{}@example.test", common::fake_id())
 }
 
+async fn headquarters(store: &storage_postgres::PgStore, permissions: &[&str]) -> String {
+    let address = email();
+    let opened = oneshot(
+        store,
+        "POST",
+        "/v1/vendors/placeholder/employees",
+        None,
+        Some(
+            &json!({
+                "email": address,
+                "password": PASSWORD,
+                "scope": "hq",
+                "permissions": permissions,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(opened.status, 201, "headquarters account");
+    login(store, &address).await
+}
+
 async fn login(store: &storage_postgres::PgStore, address: &str) -> String {
     let response = oneshot(
         store,
@@ -35,8 +57,7 @@ async fn deny_count(store: &storage_postgres::PgStore) -> i64 {
 #[tokio::test]
 async fn user_with_zero_roles_is_forbidden() {
     let (store, _schema) = migrated_store().await;
-    let hq = email();
-    let hq_cookie = login(&store, &hq).await;
+    let hq_cookie = headquarters(&store, &["vendor_employee.create"]).await;
     let staff = email();
     let created = oneshot(
         &store,
@@ -62,7 +83,7 @@ async fn user_with_zero_roles_is_forbidden() {
 #[tokio::test]
 async fn vendor_member_reads_own_vendor_and_denies_the_other() {
     let (store, _schema) = migrated_store().await;
-    let hq_cookie = login(&store, &email()).await;
+    let hq_cookie = headquarters(&store, &["vendor.create", "vendor_employee.create"]).await;
 
     let vendor_a = oneshot(
         &store,
@@ -123,7 +144,10 @@ async fn vendor_member_reads_own_vendor_and_denies_the_other() {
         None,
     )
     .await;
-    assert_eq!(other.status, 403, "cross-vendor read is forbidden, not hidden");
+    assert_eq!(
+        other.status, 403,
+        "cross-vendor read is forbidden, not hidden"
+    );
     assert_ne!(other.status, 404, "cross-vendor read must not be 404");
     let after = deny_count(&store).await;
     assert!(
@@ -146,7 +170,7 @@ async fn headquarters_with_vendor_read_sees_both_vendors() {
                 "email": hq,
                 "password": PASSWORD,
                 "scope": "hq",
-                "permissions": ["vendor.read"],
+                "permissions": ["vendor.read", "vendor.create"],
             })
             .to_string(),
         ),
@@ -199,7 +223,7 @@ async fn headquarters_with_vendor_read_sees_both_vendors() {
 #[tokio::test]
 async fn warehouse_staff_acts_only_on_the_granted_warehouse() {
     let (store, _schema) = migrated_store().await;
-    let hq_cookie = login(&store, &email()).await;
+    let hq_cookie = headquarters(&store, &["warehouse.act", "vendor_employee.create"]).await;
     let first = oneshot(
         &store,
         "POST",
@@ -263,7 +287,7 @@ async fn warehouse_staff_acts_only_on_the_granted_warehouse() {
 #[tokio::test]
 async fn role_removed_after_login_is_forbidden_on_the_next_call() {
     let (store, _schema) = migrated_store().await;
-    let hq_cookie = login(&store, &email()).await;
+    let hq_cookie = headquarters(&store, &["vendor.create", "vendor_employee.create"]).await;
     let vendor = oneshot(
         &store,
         "POST",
@@ -318,7 +342,7 @@ async fn role_removed_after_login_is_forbidden_on_the_next_call() {
 #[tokio::test]
 async fn unknown_permission_key_does_not_grant_access() {
     let (store, _schema) = migrated_store().await;
-    let hq_cookie = login(&store, &email()).await;
+    let hq_cookie = headquarters(&store, &["vendor_employee.create"]).await;
     let staff = email();
     let hired = oneshot(
         &store,
