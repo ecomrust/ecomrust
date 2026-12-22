@@ -70,6 +70,7 @@ async fn openapi_spec_is_valid_3_1_and_lists_all_mounted_paths() {
         "/v1/audit",
         "/v1/webhooks",
         "/v1/webhooks/{id}/disable",
+        "/v1/payments/sandbox",
         "/v1/plugins",
         "/v1/plugins/seams",
         "/v1/plugins/inspect",
@@ -99,8 +100,8 @@ async fn openapi_spec_is_valid_3_1_and_lists_all_mounted_paths() {
         .as_str()
         .expect("published return summary");
     assert!(
-        return_summary.contains("does not call a processor"),
-        "published return summary must say the kernel does not call a processor: {return_summary}"
+        return_summary.contains("installed payment plugin"),
+        "published return summary must say a recorded refund calls an installed payment plugin: {return_summary}"
     );
     let webhook_summary = doc["paths"]["/v1/webhooks"]["post"]["summary"]
         .as_str()

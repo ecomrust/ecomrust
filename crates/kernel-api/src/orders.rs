@@ -924,6 +924,23 @@ async fn capture_or_pay_inner(
         "pending"
     };
 
+    let plugin_ref = match crate::payment::plugin_payment_ref(
+        &state,
+        "capture",
+        &current,
+        current.total_minor,
+        idem_key,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(response) => {
+            let _ = tx.rollback().await;
+            return response;
+        }
+    };
+    let payment_ref = plugin_ref.as_deref().or(payment_ref);
+
     let updated = match tx
         .transition_order_state(OrderTransition {
             id,
@@ -1565,6 +1582,19 @@ pub async fn return_line_route(
             StatusCode::UNPROCESSABLE_ENTITY,
             "refund exceeds the remaining captured amount",
         );
+    }
+    if refund_minor > 0
+        && let Err(response) = crate::payment::plugin_payment_ref(
+            &state,
+            "refund",
+            &current,
+            refund_minor,
+            Some(idempotency_key),
+        )
+        .await
+    {
+        let _ = tx.rollback().await;
+        return response;
     }
 
     let warehouse_id = line.warehouse_id;
