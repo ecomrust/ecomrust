@@ -168,7 +168,7 @@ fn product_media_paths() -> Value {
     json!({
             "/v1/products/{id}/media": {
                 "post": {
-                    "summary": "Attach product media (raw bytes, base64 JSON, or metadata-only JSON). Requires catalog.write on the product vendor. Metadata rows store content_type, byte_size, and a lowercase SHA-256 checksum. Price and inventory are not changed. No idempotency key.",
+                    "summary": "Attach product media (raw bytes, base64 JSON, or metadata-only JSON). Requires catalog.write on the product vendor. Metadata rows store content_type, byte_size, and a lowercase SHA-256 checksum. Price and inventory are not changed. Optional Idempotency-Key header or idempotency_key field returns the existing row (200) on repeat.",
                     "requestBody": {
                         "content": {
                             "application/json": {
@@ -180,7 +180,8 @@ fn product_media_paths() -> Value {
                                         "content_base64": { "type": "string", "description": "Bytes to store. Omit for metadata-only attach." },
                                         "storage_key": { "type": "string", "description": "Relative key of bytes already stored (metadata-only attach)." },
                                         "checksum": { "type": "string", "description": "Lowercase SHA-256 hex (metadata-only attach)." },
-                                        "byte_size": { "type": "integer", "description": "Exact byte length (metadata-only attach)." }
+                                        "byte_size": { "type": "integer", "description": "Exact byte length (metadata-only attach)." },
+                                        "idempotency_key": { "type": "string", "description": "Optional client idempotency key; repeat returns 200 with existing row." }
                                     },
                                     "additionalProperties": false
                                 }

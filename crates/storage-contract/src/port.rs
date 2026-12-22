@@ -433,6 +433,8 @@ pub struct ProductMediaRow {
     pub checksum: String,
     /// Opaque storage key for the media bytes (unique).
     pub storage_key: String,
+    /// Optional client idempotency key, unique per product when set.
+    pub idempotency_key: Option<String>,
     /// Creation instant.
     pub created_at: OffsetDateTime,
 }
@@ -551,6 +553,13 @@ pub trait CatalogInventoryPort {
         &mut self,
         product_id: Uuid,
         media_id: Uuid,
+    ) -> impl Future<Output = Result<Option<ProductMediaRow>, PersistError>> + Send;
+
+    /// Loads one media metadata row by product and client idempotency key.
+    fn find_product_media_by_idempotency_key(
+        &mut self,
+        product_id: Uuid,
+        idempotency_key: &str,
     ) -> impl Future<Output = Result<Option<ProductMediaRow>, PersistError>> + Send;
 
     /// Inserts a new warehouse.

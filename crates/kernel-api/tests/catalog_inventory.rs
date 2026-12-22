@@ -1312,3 +1312,64 @@ async fn concurrent_media_attaches_get_distinct_keys_and_rows() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn media_attach_with_idempotency_key_returns_existing_row_on_repeat() {
+    let (store, _schema) = migrated_store().await;
+    let media_dir = media_dir_for_test();
+    let cookie = headquarters(&store, &["vendor.create", "catalog.read", "catalog.write"]).await;
+    let vendor_id = create_vendor(&store, &cookie, "Media Idem Vendor").await;
+    let product_id = fake_media_product(&store, &cookie, vendor_id, "SKU-MEDIA-IDEM").await;
+
+    let body = json!({
+        "content_type": "image/png",
+        "content_base64": "ZmFrZS1tZWRpYS1ieXRlcw==",
+        "idempotency_key": "media-idem-1",
+    })
+    .to_string()
+    .into_bytes();
+
+    let first = oneshot_raw(
+        &store,
+        Some(media_dir.as_path()),
+        "POST",
+        &format!("/v1/products/{product_id}/media"),
+        Some(&cookie),
+        Some("application/json"),
+        body.clone(),
+    )
+    .await;
+    assert_eq!(first.status, 201);
+    let first_json: Value = serde_json::from_slice(&first.body).expect("json");
+
+    let second = oneshot_raw(
+        &store,
+        Some(media_dir.as_path()),
+        "POST",
+        &format!("/v1/products/{product_id}/media"),
+        Some(&cookie),
+        Some("application/json"),
+        body,
+    )
+    .await;
+    assert_eq!(
+        second.status, 200,
+        "repeat attach with same idempotency_key returns 200"
+    );
+    let second_json: Value = serde_json::from_slice(&second.body).expect("json");
+    assert_eq!(first_json["id"], second_json["id"]);
+
+    let listed = oneshot_raw(
+        &store,
+        Some(media_dir.as_path()),
+        "GET",
+        &format!("/v1/products/{product_id}/media"),
+        Some(&cookie),
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(listed.status, 200);
+    let list_json: Value = serde_json::from_slice(&listed.body).expect("json");
+    assert_eq!(list_json.as_array().expect("media list").len(), 1);
+}

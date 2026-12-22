@@ -126,8 +126,8 @@ impl CatalogInventoryPort for PgTx {
         let tx = self.tx_mut()?;
         sqlx::query(
             "INSERT INTO product_media (id, product_id, content_type, byte_size, checksum, \
-                    storage_key, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                    storage_key, idempotency_key, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(media.id)
         .bind(media.product_id)
@@ -135,6 +135,7 @@ impl CatalogInventoryPort for PgTx {
         .bind(media.byte_size)
         .bind(&media.checksum)
         .bind(&media.storage_key)
+        .bind(&media.idempotency_key)
         .bind(media.created_at)
         .execute(&mut **tx)
         .await
@@ -148,7 +149,8 @@ impl CatalogInventoryPort for PgTx {
     ) -> Result<Vec<ProductMediaRow>, PersistError> {
         let tx = self.tx_mut()?;
         let rows = sqlx::query(
-            "SELECT id, product_id, content_type, byte_size, checksum, storage_key, created_at \
+            "SELECT id, product_id, content_type, byte_size, checksum, storage_key, \
+                    idempotency_key, created_at \
              FROM product_media WHERE product_id = $1 ORDER BY created_at ASC, id ASC",
         )
         .bind(product_id)
@@ -165,11 +167,31 @@ impl CatalogInventoryPort for PgTx {
     ) -> Result<Option<ProductMediaRow>, PersistError> {
         let tx = self.tx_mut()?;
         let row = sqlx::query(
-            "SELECT id, product_id, content_type, byte_size, checksum, storage_key, created_at \
+            "SELECT id, product_id, content_type, byte_size, checksum, storage_key, \
+                    idempotency_key, created_at \
              FROM product_media WHERE product_id = $1 AND id = $2",
         )
         .bind(product_id)
         .bind(media_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(row.as_ref().map(decode_product_media))
+    }
+
+    async fn find_product_media_by_idempotency_key(
+        &mut self,
+        product_id: Uuid,
+        idempotency_key: &str,
+    ) -> Result<Option<ProductMediaRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let row = sqlx::query(
+            "SELECT id, product_id, content_type, byte_size, checksum, storage_key, \
+                    idempotency_key, created_at \
+             FROM product_media WHERE product_id = $1 AND idempotency_key = $2",
+        )
+        .bind(product_id)
+        .bind(idempotency_key)
         .fetch_optional(&mut **tx)
         .await
         .map_err(map_sqlx)?;
@@ -445,6 +467,7 @@ fn decode_product_media(row: &sqlx::postgres::PgRow) -> ProductMediaRow {
         byte_size: row.get("byte_size"),
         checksum: row.get("checksum"),
         storage_key: row.get("storage_key"),
+        idempotency_key: row.get("idempotency_key"),
         created_at: row.get("created_at"),
     }
 }

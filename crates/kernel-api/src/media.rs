@@ -50,6 +50,8 @@ pub struct AttachMediaJson {
     pub checksum: Option<String>,
     /// Exact byte length of the stored bytes (metadata-only attach).
     pub byte_size: Option<i64>,
+    /// Optional client idempotency key; a repeat returns the existing media row (200).
+    pub idempotency_key: Option<String>,
 }
 
 /// Media metadata JSON DTO.
@@ -160,7 +162,83 @@ fn is_json(headers: &HeaderMap) -> bool {
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
 }
 
-fn parse_upload(headers: &HeaderMap, body: &Bytes) -> Result<Upload, Response> {
+fn header_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, Response> {
+    let Some(raw) = headers.get("idempotency-key") else {
+        return Ok(None);
+    };
+    let text = raw.to_str().map_err(|_| {
+        problem(
+            StatusCode::BAD_REQUEST,
+            "Idempotency-Key must be valid UTF-8",
+        )
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(problem(
+            StatusCode::BAD_REQUEST,
+            "Idempotency-Key must not be empty",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn merge_idempotency_key(
+    header_key: Option<String>,
+    body_key: Option<String>,
+) -> Result<Option<String>, Response> {
+    let body_key = match body_key {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(problem(
+                    StatusCode::BAD_REQUEST,
+                    "idempotency_key must not be empty",
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    match (header_key, body_key) {
+        (Some(h), Some(b)) if h != b => Err(problem(
+            StatusCode::BAD_REQUEST,
+            "Idempotency-Key header and body idempotency_key do not match",
+        )),
+        (Some(h), _) => Ok(Some(h)),
+        (None, b) => Ok(b),
+    }
+}
+
+async fn find_existing_media(
+    state: &AppState,
+    product_id: Uuid,
+    key: &str,
+) -> Result<Option<ProductMediaRow>, Response> {
+    let mut tx = state
+        .store()
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    match tx
+        .find_product_media_by_idempotency_key(product_id, key)
+        .await
+    {
+        Ok(row) => {
+            let _ = tx.commit().await;
+            Ok(row)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(map_write_error(
+                "find product media by idempotency key",
+                &err,
+            ))
+        }
+    }
+}
+
+fn parse_upload(headers: &HeaderMap, body: &Bytes) -> Result<(Upload, Option<String>), Response> {
+    let header_key = header_idempotency_key(headers)?;
     if !is_json(headers) {
         let raw_type = headers
             .get(CONTENT_TYPE)
@@ -173,15 +251,19 @@ fn parse_upload(headers: &HeaderMap, body: &Bytes) -> Result<Upload, Response> {
                 "media bytes must not be empty",
             ));
         }
-        return Ok(Upload::Bytes {
-            content_type,
-            bytes: body.to_vec(),
-        });
+        return Ok((
+            Upload::Bytes {
+                content_type,
+                bytes: body.to_vec(),
+            },
+            header_key,
+        ));
     }
 
     let parsed: AttachMediaJson = serde_json::from_slice(body)
         .map_err(|_| problem(StatusCode::BAD_REQUEST, "invalid media JSON body"))?;
     let content_type = validate_content_type(&parsed.content_type)?;
+    let idem_key = merge_idempotency_key(header_key, parsed.idempotency_key)?;
     match parsed.content_base64 {
         Some(encoded) => {
             let bytes = BASE64_STANDARD.decode(encoded.trim()).map_err(|_| {
@@ -196,18 +278,24 @@ fn parse_upload(headers: &HeaderMap, body: &Bytes) -> Result<Upload, Response> {
                     "media bytes must not be empty",
                 ));
             }
-            Ok(Upload::Bytes {
-                content_type,
-                bytes,
-            })
+            Ok((
+                Upload::Bytes {
+                    content_type,
+                    bytes,
+                },
+                idem_key,
+            ))
         }
         None => match (parsed.storage_key, parsed.checksum, parsed.byte_size) {
-            (Some(storage_key), Some(checksum), Some(byte_size)) => Ok(Upload::Stored {
-                content_type,
-                storage_key,
-                checksum,
-                byte_size,
-            }),
+            (Some(storage_key), Some(checksum), Some(byte_size)) => Ok((
+                Upload::Stored {
+                    content_type,
+                    storage_key,
+                    checksum,
+                    byte_size,
+                },
+                idem_key,
+            )),
             _ => Err(problem(
                 StatusCode::BAD_REQUEST,
                 "metadata-only attach needs storage_key, checksum, and byte_size",
@@ -348,10 +436,19 @@ pub(crate) async fn attach_media_route(
         Ok(root) => root,
         Err(r) => return r,
     };
-    let upload = match parse_upload(&headers, &body) {
-        Ok(upload) => upload,
+    let (upload, idempotency_key) = match parse_upload(&headers, &body) {
+        Ok(pair) => pair,
         Err(r) => return r,
     };
+    if let Some(ref key) = idempotency_key {
+        match find_existing_media(&state, product_id, key).await {
+            Ok(Some(existing)) => {
+                return (StatusCode::OK, Json(ProductMediaView::from(existing))).into_response();
+            }
+            Ok(None) => {}
+            Err(r) => return r,
+        }
+    }
 
     let row = match upload {
         Upload::Bytes {
@@ -371,6 +468,7 @@ pub(crate) async fn attach_media_route(
                 byte_size: i64::try_from(bytes.len()).unwrap_or(i64::MAX),
                 checksum: plugin_host::sha256_hex(&bytes),
                 storage_key,
+                idempotency_key,
                 created_at: OffsetDateTime::now_utc(),
             };
             if let Err(r) = persist_media(&state, actor_id, &row).await {
@@ -426,6 +524,7 @@ pub(crate) async fn attach_media_route(
                 byte_size,
                 checksum,
                 storage_key,
+                idempotency_key,
                 created_at: OffsetDateTime::now_utc(),
             };
             if let Err(r) = persist_media(&state, actor_id, &row).await {

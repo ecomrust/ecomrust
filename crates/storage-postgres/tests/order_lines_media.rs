@@ -235,6 +235,7 @@ async fn product_media_metadata_round_trips_without_touching_price_or_inventory(
         byte_size: 4,
         checksum: "a".repeat(64),
         storage_key: format!("media/{}", fake_id()),
+        idempotency_key: None,
         created_at: now_micros(),
     };
 
@@ -296,6 +297,7 @@ async fn product_media_checksum_must_be_sha256_hex() {
         byte_size: 4,
         checksum: "not-a-digest".to_owned(),
         storage_key: format!("media/{}", fake_id()),
+        idempotency_key: None,
         created_at: now_micros(),
     };
 
