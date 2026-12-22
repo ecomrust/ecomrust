@@ -375,3 +375,138 @@ pub trait PluginPort {
         id: &str,
     ) -> impl Future<Output = Result<bool, PersistError>> + Send;
 }
+
+/// Durable catalog product row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductRow {
+    /// Product identifier.
+    pub id: Uuid,
+    /// Owning vendor identifier.
+    pub vendor_id: Uuid,
+    /// Unique stock keeping unit.
+    pub sku: String,
+    /// Display title.
+    pub title: String,
+    /// ISO-4217 currency code.
+    pub currency: String,
+    /// Price in minor units (e.g. cents).
+    pub price_minor: i64,
+    /// Whether the product is active.
+    pub active: bool,
+}
+
+/// Durable warehouse row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarehouseRow {
+    /// Warehouse identifier.
+    pub id: Uuid,
+    /// Owning vendor identifier.
+    pub vendor_id: Uuid,
+    /// Unique warehouse code.
+    pub code: String,
+    /// Display name.
+    pub name: String,
+}
+
+/// Durable inventory level row for a (warehouse, product) pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InventoryLevelRow {
+    /// Warehouse identifier.
+    pub warehouse_id: Uuid,
+    /// Product identifier.
+    pub product_id: Uuid,
+    /// Total physical units on hand.
+    pub on_hand: i64,
+    /// Units currently reserved.
+    pub reserved: i64,
+}
+
+/// Durable stock reservation row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StockReservationRow {
+    /// Reservation identifier.
+    pub id: Uuid,
+    /// Warehouse identifier.
+    pub warehouse_id: Uuid,
+    /// Product identifier.
+    pub product_id: Uuid,
+    /// Reserved quantity.
+    pub quantity: i64,
+    /// Reservation status (`active`, `released`, `committed`).
+    pub status: String,
+    /// Caller idempotency key.
+    pub idempotency_key: String,
+}
+
+/// Outcome of an atomic stock reservation attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReserveOutcome {
+    /// Stock was reserved (or idempotently matched an existing reservation).
+    Reserved(StockReservationRow),
+    /// Insufficient available stock (`on_hand - reserved < quantity`).
+    InsufficientStock,
+}
+
+/// Transactional catalog, warehouse, and inventory reservation port.
+pub trait CatalogInventoryPort {
+    /// Inserts a new product.
+    fn create_product(
+        &mut self,
+        row: &ProductRow,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Lists all products ordered by SKU.
+    fn list_products(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<ProductRow>, PersistError>> + Send;
+
+    /// Finds one product by id.
+    fn find_product(
+        &mut self,
+        id: Uuid,
+    ) -> impl Future<Output = Result<Option<ProductRow>, PersistError>> + Send;
+
+    /// Inserts a new warehouse.
+    fn create_warehouse(
+        &mut self,
+        row: &WarehouseRow,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Lists all warehouses ordered by code.
+    fn list_warehouses(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<WarehouseRow>, PersistError>> + Send;
+
+    /// Sets on-hand inventory for a (warehouse, product) pair.
+    fn set_inventory_on_hand(
+        &mut self,
+        warehouse_id: Uuid,
+        product_id: Uuid,
+        on_hand: i64,
+    ) -> impl Future<Output = Result<InventoryLevelRow, PersistError>> + Send;
+
+    /// Gets inventory level for a (warehouse, product) pair.
+    fn get_inventory_level(
+        &mut self,
+        warehouse_id: Uuid,
+        product_id: Uuid,
+    ) -> impl Future<Output = Result<Option<InventoryLevelRow>, PersistError>> + Send;
+
+    /// Atomically reserves stock, preventing oversell and honoring `idempotency_key`.
+    fn reserve_stock(
+        &mut self,
+        reservation: &StockReservationRow,
+    ) -> impl Future<Output = Result<ReserveOutcome, PersistError>> + Send;
+
+    /// Releases an active reservation, returning reserved units to available stock.
+    fn release_reservation(
+        &mut self,
+        reservation_id: Uuid,
+    ) -> impl Future<Output = Result<Option<StockReservationRow>, PersistError>> + Send;
+
+    /// Commits an active reservation, deducting both `on_hand` and `reserved`.
+    fn commit_reservation(
+        &mut self,
+        reservation_id: Uuid,
+    ) -> impl Future<Output = Result<Option<StockReservationRow>, PersistError>> + Send;
+}

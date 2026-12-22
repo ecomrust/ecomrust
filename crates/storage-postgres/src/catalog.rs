@@ -1,0 +1,282 @@
+use sqlx::Row;
+use storage_contract::{
+    CatalogInventoryPort, InventoryLevelRow, PersistError, ProductRow, ReserveOutcome,
+    StockReservationRow, WarehouseRow,
+};
+use uuid::Uuid;
+
+use crate::error_map::map_sqlx;
+use crate::tx::PgTx;
+
+impl CatalogInventoryPort for PgTx {
+    async fn create_product(&mut self, row: &ProductRow) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "INSERT INTO products (id, vendor_id, sku, title, currency, price_minor, active) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(row.id)
+        .bind(row.vendor_id)
+        .bind(&row.sku)
+        .bind(&row.title)
+        .bind(&row.currency)
+        .bind(row.price_minor)
+        .bind(row.active)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    async fn list_products(&mut self) -> Result<Vec<ProductRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let rows = sqlx::query(
+            "SELECT id, vendor_id, sku, title, currency, price_minor, active \
+             FROM products ORDER BY sku ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(rows.iter().map(decode_product).collect())
+    }
+
+    async fn find_product(&mut self, id: Uuid) -> Result<Option<ProductRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let row = sqlx::query(
+            "SELECT id, vendor_id, sku, title, currency, price_minor, active \
+             FROM products WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(row.as_ref().map(decode_product))
+    }
+
+    async fn create_warehouse(&mut self, row: &WarehouseRow) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "INSERT INTO catalog_warehouses (id, vendor_id, code, name) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(row.id)
+        .bind(row.vendor_id)
+        .bind(&row.code)
+        .bind(&row.name)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    async fn list_warehouses(&mut self) -> Result<Vec<WarehouseRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let rows = sqlx::query(
+            "SELECT id, vendor_id, code, name FROM catalog_warehouses ORDER BY code ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(rows.iter().map(decode_warehouse).collect())
+    }
+
+    async fn set_inventory_on_hand(
+        &mut self,
+        warehouse_id: Uuid,
+        product_id: Uuid,
+        on_hand: i64,
+    ) -> Result<InventoryLevelRow, PersistError> {
+        let tx = self.tx_mut()?;
+        let row = sqlx::query(
+            "INSERT INTO inventory_levels (warehouse_id, product_id, on_hand, reserved) \
+             VALUES ($1, $2, $3, 0) \
+             ON CONFLICT (warehouse_id, product_id) DO UPDATE SET \
+               on_hand = EXCLUDED.on_hand, \
+               updated_at = now() \
+             RETURNING warehouse_id, product_id, on_hand, reserved",
+        )
+        .bind(warehouse_id)
+        .bind(product_id)
+        .bind(on_hand)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(decode_inventory(&row))
+    }
+
+    async fn get_inventory_level(
+        &mut self,
+        warehouse_id: Uuid,
+        product_id: Uuid,
+    ) -> Result<Option<InventoryLevelRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let row = sqlx::query(
+            "SELECT warehouse_id, product_id, on_hand, reserved \
+             FROM inventory_levels WHERE warehouse_id = $1 AND product_id = $2",
+        )
+        .bind(warehouse_id)
+        .bind(product_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(row.as_ref().map(decode_inventory))
+    }
+
+    async fn reserve_stock(
+        &mut self,
+        reservation: &StockReservationRow,
+    ) -> Result<ReserveOutcome, PersistError> {
+        let tx = self.tx_mut()?;
+
+        if let Some(existing) = sqlx::query(
+            "SELECT id, warehouse_id, product_id, quantity, status, idempotency_key \
+             FROM stock_reservations WHERE idempotency_key = $1",
+        )
+        .bind(&reservation.idempotency_key)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx)?
+        {
+            return Ok(ReserveOutcome::Reserved(decode_reservation(&existing)));
+        }
+
+        let updated = sqlx::query(
+            "UPDATE inventory_levels \
+             SET reserved = reserved + $3, updated_at = now() \
+             WHERE warehouse_id = $1 AND product_id = $2 AND (on_hand - reserved) >= $3",
+        )
+        .bind(reservation.warehouse_id)
+        .bind(reservation.product_id)
+        .bind(reservation.quantity)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        if updated.rows_affected() == 0 {
+            return Ok(ReserveOutcome::InsufficientStock);
+        }
+
+        sqlx::query(
+            "INSERT INTO stock_reservations (id, warehouse_id, product_id, quantity, status, idempotency_key) \
+             VALUES ($1, $2, $3, $4, 'active', $5)",
+        )
+        .bind(reservation.id)
+        .bind(reservation.warehouse_id)
+        .bind(reservation.product_id)
+        .bind(reservation.quantity)
+        .bind(&reservation.idempotency_key)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        let mut created = reservation.clone();
+        created.status = "active".to_string();
+        Ok(ReserveOutcome::Reserved(created))
+    }
+
+    async fn release_reservation(
+        &mut self,
+        reservation_id: Uuid,
+    ) -> Result<Option<StockReservationRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let row = sqlx::query(
+            "UPDATE stock_reservations SET status = 'released' \
+             WHERE id = $1 AND status = 'active' \
+             RETURNING id, warehouse_id, product_id, quantity, status, idempotency_key",
+        )
+        .bind(reservation_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let res = decode_reservation(&row);
+        sqlx::query(
+            "UPDATE inventory_levels \
+             SET reserved = reserved - $3, updated_at = now() \
+             WHERE warehouse_id = $1 AND product_id = $2",
+        )
+        .bind(res.warehouse_id)
+        .bind(res.product_id)
+        .bind(res.quantity)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(Some(res))
+    }
+
+    async fn commit_reservation(
+        &mut self,
+        reservation_id: Uuid,
+    ) -> Result<Option<StockReservationRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let row = sqlx::query(
+            "UPDATE stock_reservations SET status = 'committed' \
+             WHERE id = $1 AND status = 'active' \
+             RETURNING id, warehouse_id, product_id, quantity, status, idempotency_key",
+        )
+        .bind(reservation_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let res = decode_reservation(&row);
+        sqlx::query(
+            "UPDATE inventory_levels \
+             SET on_hand = on_hand - $3, reserved = reserved - $3, updated_at = now() \
+             WHERE warehouse_id = $1 AND product_id = $2",
+        )
+        .bind(res.warehouse_id)
+        .bind(res.product_id)
+        .bind(res.quantity)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(Some(res))
+    }
+}
+
+fn decode_product(row: &sqlx::postgres::PgRow) -> ProductRow {
+    ProductRow {
+        id: row.get("id"),
+        vendor_id: row.get("vendor_id"),
+        sku: row.get("sku"),
+        title: row.get("title"),
+        currency: row.get("currency"),
+        price_minor: row.get("price_minor"),
+        active: row.get("active"),
+    }
+}
+
+fn decode_warehouse(row: &sqlx::postgres::PgRow) -> WarehouseRow {
+    WarehouseRow {
+        id: row.get("id"),
+        vendor_id: row.get("vendor_id"),
+        code: row.get("code"),
+        name: row.get("name"),
+    }
+}
+
+fn decode_inventory(row: &sqlx::postgres::PgRow) -> InventoryLevelRow {
+    InventoryLevelRow {
+        warehouse_id: row.get("warehouse_id"),
+        product_id: row.get("product_id"),
+        on_hand: row.get("on_hand"),
+        reserved: row.get("reserved"),
+    }
+}
+
+fn decode_reservation(row: &sqlx::postgres::PgRow) -> StockReservationRow {
+    StockReservationRow {
+        id: row.get("id"),
+        warehouse_id: row.get("warehouse_id"),
+        product_id: row.get("product_id"),
+        quantity: row.get("quantity"),
+        status: row.get("status"),
+        idempotency_key: row.get("idempotency_key"),
+    }
+}

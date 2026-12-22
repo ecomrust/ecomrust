@@ -31,6 +31,18 @@ pub enum Permission {
     PluginRead,
     /// Install, swap, and remove plugins.
     PluginManage,
+    /// Read catalog products and warehouses.
+    CatalogRead,
+    /// Create or update catalog products and warehouses.
+    CatalogWrite,
+    /// Adjust inventory levels and manage stock reservations.
+    InventoryManage,
+    /// Read orders.
+    OrderRead,
+    /// Create or transition orders.
+    OrderWrite,
+    /// Read durable audit trail entries.
+    AuditRead,
 }
 
 impl Permission {
@@ -46,6 +58,12 @@ impl Permission {
             Self::WarehouseAct => "warehouse.act",
             Self::PluginRead => "plugin.read",
             Self::PluginManage => "plugin.manage",
+            Self::CatalogRead => "catalog.read",
+            Self::CatalogWrite => "catalog.write",
+            Self::InventoryManage => "inventory.manage",
+            Self::OrderRead => "order.read",
+            Self::OrderWrite => "order.write",
+            Self::AuditRead => "audit.read",
         }
     }
 
@@ -64,6 +82,12 @@ impl Permission {
             "warehouse.act" => Some(Self::WarehouseAct),
             "plugin.read" => Some(Self::PluginRead),
             "plugin.manage" => Some(Self::PluginManage),
+            "catalog.read" => Some(Self::CatalogRead),
+            "catalog.write" => Some(Self::CatalogWrite),
+            "inventory.manage" => Some(Self::InventoryManage),
+            "order.read" => Some(Self::OrderRead),
+            "order.write" => Some(Self::OrderWrite),
+            "audit.read" => Some(Self::AuditRead),
             _ => None,
         }
     }

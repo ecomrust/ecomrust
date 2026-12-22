@@ -9,6 +9,7 @@
 #![warn(missing_docs)]
 
 mod admin;
+mod catalog;
 mod config;
 mod health;
 mod plugins;
@@ -18,7 +19,7 @@ pub use config::{Config, ConfigError};
 pub use health::{AppState, HealthStatus, health};
 
 use axum::Router;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use http::HeaderName;
 use http::header::{AUTHORIZATION, COOKIE};
 use storage_postgres::PgStore;
@@ -54,6 +55,27 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/users/{id}/roles", delete(admin::clear_roles))
         .route("/v1/plugins", get(plugins::list_plugins_route))
+        .route(
+            "/v1/products",
+            post(catalog::create_product_route).get(catalog::list_products_route),
+        )
+        .route(
+            "/v1/catalog/warehouses",
+            post(catalog::create_warehouse_route).get(catalog::list_warehouses_route),
+        )
+        .route(
+            "/v1/inventory/{warehouse_id}/{product_id}",
+            put(catalog::set_inventory_route).get(catalog::get_inventory_route),
+        )
+        .route("/v1/reservations", post(catalog::reserve_stock_route))
+        .route(
+            "/v1/reservations/{id}/release",
+            post(catalog::release_reservation_route),
+        )
+        .route(
+            "/v1/reservations/{id}/commit",
+            post(catalog::commit_reservation_route),
+        )
         .route("/v1/plugins/inspect", post(plugins::inspect_plugin_route))
         .route("/v1/plugins/install", post(plugins::install_plugin_route))
         .layer(SetSensitiveRequestHeadersLayer::new(vec![
