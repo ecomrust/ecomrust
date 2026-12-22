@@ -15,7 +15,8 @@ const ORDER_COLUMNS: &str = "id, vendor_id, warehouse_id, product_id, quantity, 
      subtotal_minor, tax_minor, tax_lines, total_minor, reservation_id, state, \
      payment_ref, fulfillment_ref, idempotency_key, \
      authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key, \
-     tax_bps, place_idempotency_key";
+     tax_bps, place_idempotency_key, promotion_id, discount_minor, shipping_minor, \
+     shipping_quote_id";
 
 /// Shared order line projection.
 const LINE_COLUMNS: &str = "id, order_id, product_id, variant_id, warehouse_id, quantity, \
@@ -43,6 +44,10 @@ fn map_order(r: &sqlx::postgres::PgRow) -> OrderRow {
         fulfill_idempotency_key: r.get("fulfill_idempotency_key"),
         tax_bps: r.get("tax_bps"),
         place_idempotency_key: r.get("place_idempotency_key"),
+        promotion_id: r.get("promotion_id"),
+        discount_minor: r.get("discount_minor"),
+        shipping_minor: r.get("shipping_minor"),
+        shipping_quote_id: r.get("shipping_quote_id"),
     }
 }
 
@@ -78,9 +83,10 @@ impl OrderOutboxPort for PgTx {
                     subtotal_minor, tax_minor, tax_lines, total_minor, reservation_id, state, \
                     payment_ref, fulfillment_ref, idempotency_key, \
                     authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key, \
-                    tax_bps, place_idempotency_key) \
+                    tax_bps, place_idempotency_key, promotion_id, discount_minor, shipping_minor, \
+                    shipping_quote_id) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-                     $18, $19, $20) \
+                     $18, $19, $20, $21, $22, $23, $24) \
              RETURNING {ORDER_COLUMNS}"
         );
         let inserted = sqlx::query(sqlx::AssertSqlSafe(insert_sql))
@@ -104,6 +110,10 @@ impl OrderOutboxPort for PgTx {
             .bind(&row.fulfill_idempotency_key)
             .bind(row.tax_bps)
             .bind(&row.place_idempotency_key)
+            .bind(row.promotion_id)
+            .bind(row.discount_minor)
+            .bind(row.shipping_minor)
+            .bind(row.shipping_quote_id)
             .fetch_one(&mut **tx)
             .await
             .map_err(crate::error_map::map_sqlx)?;
@@ -196,6 +206,10 @@ impl OrderOutboxPort for PgTx {
                  quantity = $11, \
                  reservation_id = $12, \
                  place_idempotency_key = COALESCE($13, place_idempotency_key), \
+                 promotion_id = $14, \
+                 discount_minor = $15, \
+                 shipping_minor = $16, \
+                 shipping_quote_id = $17, \
                  updated_at = now() \
              WHERE id = $1 AND state = $2 \
              RETURNING {ORDER_COLUMNS}"
@@ -214,6 +228,10 @@ impl OrderOutboxPort for PgTx {
             .bind(u.quantity)
             .bind(u.reservation_id)
             .bind(u.place_idempotency_key)
+            .bind(u.promotion_id)
+            .bind(u.discount_minor)
+            .bind(u.shipping_minor)
+            .bind(u.shipping_quote_id)
             .fetch_optional(&mut **tx)
             .await
             .map_err(crate::error_map::map_sqlx)?;

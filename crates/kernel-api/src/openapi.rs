@@ -133,7 +133,11 @@ async fn openapi_spec() -> Json<Value> {
         }
     });
     if let Some(paths) = doc["paths"].as_object_mut() {
-        for extra in [product_media_paths(), order_draft_paths()] {
+        for extra in [
+            product_media_paths(),
+            order_draft_paths(),
+            promotion_paths(),
+        ] {
             if let Value::Object(map) = extra {
                 paths.extend(map);
             }
@@ -151,13 +155,32 @@ fn order_draft_paths() -> Value {
             },
             "/v1/order-drafts/{id}": {
                 "get": { "summary": "Get a draft with its lines. Returns 404 for orders that are not drafts." },
-                "put": { "summary": "Replace all draft lines and recompute totals using current prices. Rejects empty lines (400), another vendor's product, variant, or warehouse (422), and mixed currencies (422). Reserves no stock. Returns 409 if the order is not a draft." }
+                "put": { "summary": "Replace all draft lines and recompute totals using current prices. Clears shipping when the chosen quote currency no longer matches the order. Rejects empty lines (400), another vendor's product, variant, or warehouse (422), and mixed currencies (422). Reserves no stock. Returns 409 if the order is not a draft." }
             },
             "/v1/order-drafts/{id}/place": {
                 "post": { "summary": "Place a draft: snapshot prices, reserve stock per line in one transaction, and move the order to pending. Requires an idempotency_key; a repeat with the same key returns the placed order (200). Returns 422 for a draft with no lines and 409 when stock is insufficient (nothing is reserved)." }
             },
             "/v1/order-drafts/{id}/cancel": {
                 "post": { "summary": "Cancel a draft (draft -> cancelled). Draft lines hold no stock, so nothing is released. Returns 409 if the order is not a draft." }
+            }
+    })
+}
+
+/// Promotion and shipping-quote paths. Built apart from the main document so the
+/// `json!` macro stays within its recursion limit.
+fn promotion_paths() -> Value {
+    json!({
+            "/v1/promotions": {
+                "post": { "summary": "Create a vendor-scoped promotion. Code is trimmed and uppercased. Kind is fixed or percent_bps. Requires catalog.write on the vendor." }
+            },
+            "/v1/shipping-rates": {
+                "post": { "summary": "Create a kernel-held shipping rate. Method code and currency are trimmed and uppercased. Amount is integer minor units and may be zero. Requires catalog.write on the vendor." }
+            },
+            "/v1/orders/{id}/promotion": {
+                "post": { "summary": "Apply one active promotion to a draft or pending order. A new code replaces the previous promotion. Tax stays on the pre-discount subtotal. Requires order.write on the stored vendor." }
+            },
+            "/v1/orders/{id}/shipping-quote": {
+                "post": { "summary": "Quote shipping from a kernel-held rate. The amount comes from the stored active rate and must match the order currency. A new quote replaces the chosen quote and keeps history. Requires order.write on the stored vendor." }
             }
     })
 }

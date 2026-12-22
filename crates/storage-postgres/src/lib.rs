@@ -12,6 +12,7 @@ mod identity;
 mod orders;
 mod plugins;
 mod pool;
+mod promotions;
 mod tx;
 
 use secrecy::{ExposeSecret, SecretString};

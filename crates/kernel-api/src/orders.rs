@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use storage_contract::{
     AuditEvent, CatalogInventoryPort, OrderLineRow, OrderOutboxPort, OrderRow, OrderTransition,
-    OutboxEventRow, ReserveOutcome, StockReservationRow, StoragePort, StorageTx,
+    OutboxEventRow, PromotionRow, ReserveOutcome, StockReservationRow, StoragePort, StorageTx,
 };
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -94,6 +94,14 @@ pub struct OrderResponse {
     /// Order lines. Present on create and get responses; omitted elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lines: Option<Vec<OrderLineResponse>>,
+    /// Applied promotion UUID, when present.
+    pub promotion_id: Option<Uuid>,
+    /// Promotion discount in minor currency units.
+    pub discount_minor: i64,
+    /// Chosen shipping amount in minor currency units.
+    pub shipping_minor: i64,
+    /// Chosen shipping quote UUID, when present.
+    pub shipping_quote_id: Option<Uuid>,
 }
 
 impl OrderResponse {
@@ -152,6 +160,10 @@ impl From<OrderRow> for OrderResponse {
             idempotency_key: r.idempotency_key,
             tax_bps: r.tax_bps,
             lines: None,
+            promotion_id: r.promotion_id,
+            discount_minor: r.discount_minor,
+            shipping_minor: r.shipping_minor,
+            shipping_quote_id: r.shipping_quote_id,
         }
     }
 }
@@ -171,6 +183,31 @@ pub struct AuditRecordResponse {
     pub actor: String,
     pub action: String,
     pub subject: String,
+}
+
+/// Discount, tax, tax lines, and total for one order money snapshot.
+///
+/// Tax stays on the pre-discount subtotal. The discount never exceeds the
+/// subtotal. Total is subtotal plus tax plus shipping minus discount.
+pub(crate) fn adjusted_totals(
+    subtotal_minor: i64,
+    tax_bps: i64,
+    promotion: Option<&PromotionRow>,
+    shipping_minor: i64,
+) -> (i64, i64, Value, i64) {
+    let (tax_minor, tax_lines) = compute_manual_tax_lines(subtotal_minor, tax_bps);
+    let discount_minor = match promotion {
+        Some(p) if p.kind == "fixed" => p.value.min(subtotal_minor).max(0),
+        Some(p) if p.kind == "percent_bps" => (subtotal_minor.saturating_mul(p.value) / 10_000)
+            .min(subtotal_minor)
+            .max(0),
+        _ => 0,
+    };
+    let total_minor = subtotal_minor
+        .saturating_add(tax_minor)
+        .saturating_add(shipping_minor)
+        .saturating_sub(discount_minor);
+    (discount_minor, tax_minor, tax_lines, total_minor)
 }
 
 pub(crate) fn compute_manual_tax_lines(subtotal_minor: i64, tax_bps: i64) -> (i64, Value) {
@@ -290,8 +327,8 @@ pub async fn create_order_route(
 
     let unit_price_minor = product.price_minor;
     let subtotal_minor = unit_price_minor.saturating_mul(req.quantity);
-    let (tax_minor, tax_lines) = compute_manual_tax_lines(subtotal_minor, tax_bps);
-    let total_minor = subtotal_minor.saturating_add(tax_minor);
+    let (_discount_minor, tax_minor, tax_lines, total_minor) =
+        adjusted_totals(subtotal_minor, tax_bps, None, 0);
 
     let reservation_id = Uuid::now_v7();
     let res_row = StockReservationRow {
@@ -341,6 +378,10 @@ pub async fn create_order_route(
         fulfill_idempotency_key: None,
         tax_bps: stored_tax_bps,
         place_idempotency_key: None,
+        promotion_id: None,
+        discount_minor: 0,
+        shipping_minor: 0,
+        shipping_quote_id: None,
     };
 
     let created = match tx.create_order(&order_row).await {
