@@ -286,15 +286,7 @@ where
     })?;
     let user_id = Uuid::now_v7();
     let mut tx = store.begin().await?;
-    hire_in_tx(
-        &mut tx,
-        user_id,
-        email,
-        &phc,
-        placement,
-        permission_keys,
-    )
-    .await?;
+    hire_in_tx(&mut tx, user_id, email, &phc, placement, permission_keys).await?;
     tx.commit().await?;
     Ok(user_id)
 }
@@ -390,10 +382,7 @@ where
 ///
 /// Returns [`KernelError::Persist`] when the read cannot finish.
 #[tracing::instrument(skip(store))]
-pub async fn warehouse_record_exists<S>(
-    store: &S,
-    warehouse_id: Uuid,
-) -> Result<bool, KernelError>
+pub async fn warehouse_record_exists<S>(store: &S, warehouse_id: Uuid) -> Result<bool, KernelError>
 where
     S: storage_contract::StoragePort,
     S::Tx: storage_contract::IdentityPort,
@@ -410,10 +399,7 @@ where
 ///
 /// Returns [`KernelError::Persist`] when the read cannot finish.
 #[tracing::instrument(skip(store, only))]
-pub async fn list_vendor_ids<S>(
-    store: &S,
-    only: Option<&[Uuid]>,
-) -> Result<Vec<Uuid>, KernelError>
+pub async fn list_vendor_ids<S>(store: &S, only: Option<&[Uuid]>) -> Result<Vec<Uuid>, KernelError>
 where
     S: storage_contract::StoragePort,
     S::Tx: storage_contract::IdentityPort,
@@ -659,6 +645,8 @@ mod tests {
             Permission::VendorEmployeeCreate,
             Permission::WarehouseRead,
             Permission::WarehouseAct,
+            Permission::PluginRead,
+            Permission::PluginManage,
         ];
         for key in keys {
             assert_eq!(Permission::parse(key.as_str()), Some(key));

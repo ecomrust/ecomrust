@@ -348,15 +348,19 @@ pub struct InstalledPluginRow {
     pub granted_capabilities: Vec<String>,
     /// Staff user who granted consent.
     pub consented_by: Uuid,
+    /// Verified WebAssembly artifact bytes bound to `checksum_sha256`.
+    pub artifact_bytes: Vec<u8>,
 }
 
 /// Transactional plugin registry persistence port.
 pub trait PluginPort {
-    /// Inserts or replaces an installed plugin record inside the active transaction.
-    fn upsert_installed_plugin(
+    /// Inserts a new installed plugin record inside the active transaction.
+    ///
+    /// Returns `Ok(true)` if inserted, or `Ok(false)` if a plugin with the same `id` already exists.
+    fn insert_installed_plugin(
         &mut self,
         row: &InstalledPluginRow,
-    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+    ) -> impl Future<Output = Result<bool, PersistError>> + Send;
 
     /// Lists all installed plugins ordered by id.
     fn list_installed_plugins(

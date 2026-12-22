@@ -24,13 +24,23 @@ mod session;
 pub use config::{Config, ConfigError};
 pub use health::{AppState, HealthStatus, health};
 
+use std::time::Duration;
+
 use axum::Router;
 use axum::routing::{delete, get, post, put};
-use http::HeaderName;
 use http::header::{AUTHORIZATION, COOKIE};
+use http::{HeaderName, StatusCode};
 use storage_postgres::PgStore;
+use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
+use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
+
+/// Maximum request body size accepted by the HTTP API (2 MiB).
+const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum request handling timeout before returning `408 Request Timeout`.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Builds the Axum router: public health, staff session, and scoped staff routes.
 pub fn router(state: AppState) -> Router {
@@ -95,6 +105,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/plugins/inspect", post(plugins::inspect_plugin_route))
         .route("/v1/plugins/install", post(plugins::install_plugin_route))
         .merge(openapi::router())
+        .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            REQUEST_TIMEOUT,
+        ))
         .layer(SetSensitiveRequestHeadersLayer::new(vec![
             AUTHORIZATION,
             COOKIE,

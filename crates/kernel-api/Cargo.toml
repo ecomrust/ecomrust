@@ -30,11 +30,13 @@ plugin-host.workspace = true
 storage-contract.workspace = true
 time.workspace = true
 uuid.workspace = true
+base64.workspace = true
 
 [dev-dependencies]
 storage-contract.workspace = true
 auth-email.workspace = true
 uuid.workspace = true
+wat.workspace = true
 
 [lints]
 workspace = true

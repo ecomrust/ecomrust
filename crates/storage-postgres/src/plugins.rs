@@ -7,10 +7,10 @@ use crate::error_map::map_sqlx;
 use crate::tx::PgTx;
 
 impl PluginPort for PgTx {
-    async fn upsert_installed_plugin(
+    async fn insert_installed_plugin(
         &mut self,
         row: &InstalledPluginRow,
-    ) -> Result<(), PersistError> {
+    ) -> Result<bool, PersistError> {
         let caps_json = Value::Array(
             row.granted_capabilities
                 .iter()
@@ -18,20 +18,11 @@ impl PluginPort for PgTx {
                 .collect(),
         );
         let tx = self.tx_mut()?;
-        sqlx::query(
+        let res = sqlx::query(
             "INSERT INTO installed_plugins \
-             (id, name, version, kind, abi_version, checksum_sha256, entrypoint, granted_capabilities, consented_by) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-             ON CONFLICT (id) DO UPDATE SET \
-               name = EXCLUDED.name, \
-               version = EXCLUDED.version, \
-               kind = EXCLUDED.kind, \
-               abi_version = EXCLUDED.abi_version, \
-               checksum_sha256 = EXCLUDED.checksum_sha256, \
-               entrypoint = EXCLUDED.entrypoint, \
-               granted_capabilities = EXCLUDED.granted_capabilities, \
-               consented_by = EXCLUDED.consented_by, \
-               installed_at = now()",
+             (id, name, version, kind, abi_version, checksum_sha256, entrypoint, granted_capabilities, consented_by, artifact_bytes) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             ON CONFLICT (id) DO NOTHING",
         )
         .bind(&row.id)
         .bind(&row.name)
@@ -42,16 +33,17 @@ impl PluginPort for PgTx {
         .bind(&row.entrypoint)
         .bind(caps_json)
         .bind(row.consented_by)
+        .bind(&row.artifact_bytes)
         .execute(&mut **tx)
         .await
         .map_err(map_sqlx)?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     async fn list_installed_plugins(&mut self) -> Result<Vec<InstalledPluginRow>, PersistError> {
         let tx = self.tx_mut()?;
         let rows = sqlx::query(
-            "SELECT id, name, version, kind, abi_version, checksum_sha256, entrypoint, granted_capabilities, consented_by \
+            "SELECT id, name, version, kind, abi_version, checksum_sha256, entrypoint, granted_capabilities, consented_by, artifact_bytes \
              FROM installed_plugins ORDER BY id ASC",
         )
         .fetch_all(&mut **tx)
@@ -71,7 +63,7 @@ impl PluginPort for PgTx {
     ) -> Result<Option<InstalledPluginRow>, PersistError> {
         let tx = self.tx_mut()?;
         let row = sqlx::query(
-            "SELECT id, name, version, kind, abi_version, checksum_sha256, entrypoint, granted_capabilities, consented_by \
+            "SELECT id, name, version, kind, abi_version, checksum_sha256, entrypoint, granted_capabilities, consented_by, artifact_bytes \
              FROM installed_plugins WHERE id = $1",
         )
         .bind(id)
@@ -119,5 +111,6 @@ fn decode_plugin_row(row: &sqlx::postgres::PgRow) -> Result<InstalledPluginRow, 
         entrypoint: row.try_get("entrypoint").map_err(map_sqlx)?,
         granted_capabilities,
         consented_by: row.try_get::<Uuid, _>("consented_by").map_err(map_sqlx)?,
+        artifact_bytes: row.try_get("artifact_bytes").map_err(map_sqlx)?,
     })
 }
