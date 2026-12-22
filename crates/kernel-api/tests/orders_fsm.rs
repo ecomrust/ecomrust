@@ -1053,7 +1053,7 @@ async fn compat_pay_commits_and_cancel_releases_only_their_own_line_reservation(
 }
 
 // ---------------------------------------------------------------------------
-// Draft orders: create, replace, place, cancel (plan 07-03)
+// Draft orders: create, replace, place, cancel
 // ---------------------------------------------------------------------------
 
 const DRAFT_PERMISSIONS: &[&str] = &[

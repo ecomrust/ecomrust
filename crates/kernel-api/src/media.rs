@@ -2,8 +2,8 @@
 //!
 //! Metadata lives in Postgres through `CatalogInventoryPort`. Bytes live under the
 //! directory configured by `ECOMRUST_MEDIA_DIR`. Every route loads the product first
-//! and authorizes against its stored `vendor_id` (D-17). A media write never touches
-//! product price or inventory (D-15), and it never runs inside an order or stock
+//! and authorizes against its stored `vendor_id`. A media write never touches
+//! product price or inventory, and it never runs inside an order or stock
 //! transaction.
 
 use std::path::{Component, Path, PathBuf};
@@ -122,7 +122,7 @@ fn media_root(state: &AppState) -> Result<&Path, Response> {
 /// Returns `key` as a relative path made only of normal components.
 ///
 /// Empty, absolute, `.`, and `..` segments are rejected, so the resolved path
-/// stays inside the media directory (D-14).
+/// stays inside the media directory.
 fn safe_relative_path(key: &str) -> Option<PathBuf> {
     let path = Path::new(key);
     let ok = !key.trim().is_empty()
@@ -513,7 +513,7 @@ pub(crate) async fn get_media_route(
 
 /// `GET /v1/products/{id}/media/{media_id}/content` — streams the stored bytes.
 ///
-/// A missing file returns `404` and never invents bytes (D-16).
+/// A missing file returns `404` and never invents bytes.
 pub(crate) async fn get_media_content_route(
     State(state): State<AppState>,
     headers: HeaderMap,

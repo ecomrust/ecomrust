@@ -910,7 +910,7 @@ async fn media_attach_stores_bytes_and_metadata_without_touching_price_or_audit_
     let on_disk = std::fs::read(dir.join(storage_key)).expect("bytes written");
     assert_eq!(on_disk, FAKE_MEDIA, "stored bytes must match the upload");
 
-    // Price is unchanged by the attach (CAT-10, D-15).
+    // Price is unchanged by the attach.
     let product: Value = serde_json::from_slice(
         &oneshot(
             &store,
