@@ -132,6 +132,7 @@ async fn openapi_spec() -> Json<Value> {
     if let Some(paths) = doc["paths"].as_object_mut() {
         for extra in [
             product_media_paths(),
+            store_paths(),
             order_draft_paths(),
             promotion_paths(),
             fulfillment_paths(),
@@ -257,6 +258,33 @@ fn product_media_paths() -> Value {
                         },
                         "404": { "description": "Media not found, or its bytes are missing" }
                     }
+                }
+            }
+    })
+}
+
+/// Public store paths. Built apart from the main document so the `json!` macro
+/// stays within its recursion limit.
+fn store_paths() -> Value {
+    json!({
+            "/v1/store/products": {
+                "get": {
+                    "summary": "List active products across vendors. This read needs no staff session. Only active products are returned. Public JSON omits sku and active."
+                }
+            },
+            "/v1/store/products/{id}": {
+                "get": {
+                    "summary": "Get one active product and its public variants. This read needs no staff session. Only active products are returned. Public JSON omits sku and active. An inactive or missing product returns 404."
+                }
+            },
+            "/v1/store/products/{id}/media": {
+                "get": {
+                    "summary": "List public media for an active product. This read needs no staff session. Public JSON omits storage_key and checksum. An inactive or missing product returns 404."
+                }
+            },
+            "/v1/store/products/{id}/media/{media_id}/content": {
+                "get": {
+                    "summary": "Download stored media bytes for an active product. This read needs no staff session. The response uses the stored content type and nosniff. A missing file returns 404."
                 }
             }
     })
