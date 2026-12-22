@@ -15,8 +15,8 @@ use serde::Deserialize;
 use serde_json::json;
 use storage_contract::{
     AuditEvent, CatalogInventoryPort, DraftOrderUpdate, OrderLineRow, OrderOutboxPort, OrderRow,
-    OrderTransition, OutboxEventRow, PersistError, ReserveOutcome, StockReservationRow,
-    StoragePort, StorageTx,
+    OrderTransition, OutboxEventRow, PersistError, PromotionShippingPort, ReserveOutcome,
+    StockReservationRow, StoragePort, StorageTx,
 };
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -24,7 +24,8 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::catalog::{ORDER_RESERVATION_TTL_SECONDS, authenticate_session, authorize_user};
 use crate::orders::{
-    DEFAULT_TAX_BPS, OrderResponse, compute_manual_tax_lines, error_response, validate_non_empty,
+    DEFAULT_TAX_BPS, OrderResponse, adjusted_totals, compute_manual_tax_lines, error_response,
+    validate_non_empty,
 };
 
 /// Request payload for `POST /v1/order-drafts`.
@@ -193,6 +194,24 @@ fn totals(priced: &[PricedLine], tax_bps: i64) -> (String, i64, i64, serde_json:
     let (tax_minor, tax_lines) = compute_manual_tax_lines(subtotal, tax_bps);
     let total = subtotal.saturating_add(tax_minor);
     (currency, subtotal, tax_minor, tax_lines, total)
+}
+
+/// Recomputes discount, tax, and total from the promotion and shipping already stored on the order.
+async fn recomputed_adjustments(
+    tx: &mut storage_postgres::PgTx,
+    row: &OrderRow,
+    subtotal_minor: i64,
+) -> Result<(i64, i64, serde_json::Value, i64), PersistError> {
+    let promotion = match row.promotion_id {
+        Some(id) => tx.find_promotion(id).await?,
+        None => None,
+    };
+    Ok(adjusted_totals(
+        subtotal_minor,
+        i64::from(row.tax_bps),
+        promotion.as_ref(),
+        row.shipping_minor,
+    ))
 }
 
 /// Returns the draft already stored under `key` (200), used when a concurrent create won the key.
@@ -500,8 +519,15 @@ pub async fn replace_draft_route(
         return internal(e);
     }
 
-    let (currency, subtotal_minor, tax_minor, tax_lines, total_minor) =
-        totals(&priced, i64::from(row.tax_bps));
+    let (currency, subtotal_minor, _, _, _) = totals(&priced, i64::from(row.tax_bps));
+    let (discount_minor, tax_minor, tax_lines, total_minor) =
+        match recomputed_adjustments(&mut tx, &row, subtotal_minor).await {
+            Ok(values) => values,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return internal(e);
+            }
+        };
     let update = DraftOrderUpdate {
         id: row.id,
         expected_state: "draft",
@@ -516,10 +542,10 @@ pub async fn replace_draft_route(
         quantity: None,
         reservation_id: None,
         place_idempotency_key: None,
-        promotion_id: None,
-        discount_minor: 0,
-        shipping_minor: 0,
-        shipping_quote_id: None,
+        promotion_id: row.promotion_id,
+        discount_minor,
+        shipping_minor: row.shipping_minor,
+        shipping_quote_id: row.shipping_quote_id,
     };
     let updated = match tx.update_draft_order(&update).await {
         Ok(Some(o)) => o,
@@ -669,8 +695,15 @@ pub async fn place_draft_route(
         return internal(e);
     }
 
-    let (currency, subtotal_minor, tax_minor, tax_lines, total_minor) =
-        totals(&priced, i64::from(row.tax_bps));
+    let (currency, subtotal_minor, _, _, _) = totals(&priced, i64::from(row.tax_bps));
+    let (discount_minor, tax_minor, tax_lines, total_minor) =
+        match recomputed_adjustments(&mut tx, &row, subtotal_minor).await {
+            Ok(values) => values,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return internal(e);
+            }
+        };
     // The legacy one-line projection is set only when the order has exactly one line.
     let single = match placed_lines.as_slice() {
         [only] => Some(only),
@@ -690,10 +723,10 @@ pub async fn place_draft_route(
         quantity: single.map(|l| l.quantity),
         reservation_id: single.and_then(|l| l.reservation_id),
         place_idempotency_key: Some(key),
-        promotion_id: None,
-        discount_minor: 0,
-        shipping_minor: 0,
-        shipping_quote_id: None,
+        promotion_id: row.promotion_id,
+        discount_minor,
+        shipping_minor: row.shipping_minor,
+        shipping_quote_id: row.shipping_quote_id,
     };
     let updated = match tx.update_draft_order(&update).await {
         Ok(Some(o)) => o,
