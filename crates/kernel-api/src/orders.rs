@@ -960,7 +960,7 @@ pub async fn fulfill_order_route(
     (StatusCode::OK, Json(OrderResponse::from(updated))).into_response()
 }
 
-/// `POST /v1/orders/{id}/fulfillments` — fulfills named open lines and leaves the order paid while any line stays open.
+/// `POST /v1/orders/{id}/fulfillments` — fulfills named open lines. The order stays paid while any line is open and becomes fulfilled when every line is closed.
 pub async fn fulfill_lines_route(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1007,13 +1007,6 @@ pub async fn fulfill_lines_route(
         let _ = tx.rollback().await;
         return r;
     }
-    if current.state != "paid" {
-        let _ = tx.rollback().await;
-        return error_response(
-            StatusCode::CONFLICT,
-            &format!("cannot fulfill lines from state '{}'", current.state),
-        );
-    }
 
     match tx.find_order_fulfillment(current.id, idempotency_key).await {
         Ok(Some(stored)) => {
@@ -1045,6 +1038,13 @@ pub async fn fulfill_lines_route(
             let _ = tx.rollback().await;
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
+    }
+    if current.state != "paid" {
+        let _ = tx.rollback().await;
+        return error_response(
+            StatusCode::CONFLICT,
+            &format!("cannot fulfill lines from state '{}'", current.state),
+        );
     }
 
     let lines = match tx.list_order_lines(current.id).await {
@@ -1138,15 +1138,107 @@ pub async fn fulfill_lines_route(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
+    let order = match complete_paid_order_if_closed(
+        &mut tx,
+        current,
+        fulfillment_ref,
+        actor_id,
+        &updated_lines,
+    )
+    .await
+    {
+        Ok(order) => order,
+        Err(response) => {
+            let _ = tx.rollback().await;
+            return response;
+        }
+    };
     if let Err(e) = tx.commit().await {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
-    tracing::info!(order_id = %current.id, line_count = req.line_ids.len(), "order lines fulfilled");
+    tracing::info!(order_id = %order.id, line_count = req.line_ids.len(), "order lines fulfilled");
     (
         StatusCode::OK,
-        Json(OrderResponse::from(current).with_lines(updated_lines)),
+        Json(OrderResponse::from(order).with_lines(updated_lines)),
     )
         .into_response()
+}
+
+/// Marks a paid order fulfilled when every line is fulfilled or cancelled.
+///
+/// Partial fulfillment leaves the order paid and writes no `order.fulfilled` event.
+async fn complete_paid_order_if_closed<T>(
+    tx: &mut T,
+    current: OrderRow,
+    fulfillment_ref: &str,
+    actor_id: Uuid,
+    lines: &[OrderLineRow],
+) -> Result<OrderRow, Response>
+where
+    T: OrderOutboxPort + StorageTx,
+{
+    if lines.iter().any(|line| line.fulfillment_state == "open") {
+        return Ok(current);
+    }
+
+    let updated = match tx
+        .transition_order_state(OrderTransition {
+            id: current.id,
+            expected_state: "paid",
+            next_state: "fulfilled",
+            payment_ref: None,
+            fulfillment_ref: Some(fulfillment_ref),
+            authorize_idempotency_key: None,
+            pay_idempotency_key: None,
+            fulfill_idempotency_key: None,
+        })
+        .await
+    {
+        Ok(Some(order)) => order,
+        Ok(None) => {
+            return Err(error_response(
+                StatusCode::CONFLICT,
+                &format!("cannot fulfill order from state '{}'", current.state),
+            ));
+        }
+        Err(e) => {
+            return Err(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &e.to_string(),
+            ));
+        }
+    };
+
+    let event = OutboxEventRow {
+        id: Uuid::now_v7(),
+        topic: "order.fulfilled".to_owned(),
+        payload: json!({
+            "order_id": updated.id,
+            "fulfillment_ref": updated.fulfillment_ref,
+        }),
+    };
+    if let Err(e) = tx.append_outbox_event(&event).await {
+        return Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &e.to_string(),
+        ));
+    }
+
+    let actor_str = actor_id.to_string();
+    let subject_str = updated.id.to_string();
+    let audit = AuditEvent {
+        actor: &actor_str,
+        action: "order.fulfilled",
+        subject: Some(&subject_str),
+        payload: None,
+    };
+    if let Err(e) = tx.insert_audit(&audit).await {
+        return Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &e.to_string(),
+        ));
+    }
+    Ok(updated)
 }
 
 /// `POST /v1/orders/{id}/cancel` — cancels an unfulfilled order (`pending | authorized -> cancelled`) and releases reservation.

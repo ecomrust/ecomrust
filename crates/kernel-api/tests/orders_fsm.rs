@@ -3086,3 +3086,238 @@ async fn cancelled_and_fulfilled_orders_reject_line_fulfillment() {
         "a one-line paid order can name that single line"
     );
 }
+
+fn line_ids_in_order(order: &Value) -> Vec<String> {
+    order["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .map(|line| line["id"].as_str().expect("line id").to_owned())
+        .collect()
+}
+
+async fn fulfilled_event_count(store: &storage_postgres::PgStore, cookie: &str) -> usize {
+    let outbox: Value = serde_json::from_slice(
+        &oneshot(store, "GET", "/v1/outbox", Some(cookie), None)
+            .await
+            .body,
+    )
+    .expect("outbox json");
+    outbox_topics(&outbox)
+        .into_iter()
+        .filter(|topic| topic == "order.fulfilled")
+        .count()
+}
+
+#[tokio::test]
+async fn closing_the_last_open_line_fulfills_the_order_once() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Last Line Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-LL-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-LL-002", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-last-line-1",
+        "place-last-line-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let first_ids = line_ids_in_order(&paid);
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+    let line_b = line_by_warehouse(&paid, &warehouse_b)["id"]
+        .as_str()
+        .expect("line b")
+        .to_owned();
+    let discount = paid["discount_minor"].clone();
+    let shipping = paid["shipping_minor"].clone();
+    let total = paid["total_minor"].clone();
+    let fulfilled_before = fulfilled_event_count(&store, &cookie).await;
+
+    let first = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-FIRST-LINE",
+        json!([line_a]),
+        "last-line-first",
+    )
+    .await;
+    assert_eq!(first.status, 200, "the first open line must fulfill");
+    let partial: Value = serde_json::from_slice(&first.body).expect("partial json");
+    assert_eq!(partial["state"], "paid");
+    assert_eq!(partial["discount_minor"], discount);
+    assert_eq!(partial["shipping_minor"], shipping);
+    assert_eq!(partial["total_minor"], total);
+    assert_eq!(
+        fulfilled_event_count(&store, &cookie).await,
+        fulfilled_before,
+        "a partial fulfillment must not append order.fulfilled"
+    );
+    let after_partial = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(line_ids_in_order(&after_partial), first_ids);
+
+    let second = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-LAST-LINE",
+        json!([line_b]),
+        "last-line-second",
+    )
+    .await;
+    assert_eq!(second.status, 200, "the last open line must fulfill");
+    let completed: Value = serde_json::from_slice(&second.body).expect("completed json");
+    assert_eq!(completed["state"], "fulfilled");
+    assert_eq!(completed["fulfillment_ref"], "MANUAL-LAST-LINE");
+    assert_eq!(completed["discount_minor"], discount);
+    assert_eq!(completed["shipping_minor"], shipping);
+    assert_eq!(completed["total_minor"], total);
+    assert_eq!(
+        line_by_warehouse(&completed, &warehouse_a)["fulfillment_state"],
+        "fulfilled"
+    );
+    assert_eq!(
+        line_by_warehouse(&completed, &warehouse_b)["fulfillment_state"],
+        "fulfilled"
+    );
+    assert_eq!(
+        fulfilled_event_count(&store, &cookie).await,
+        fulfilled_before + 1,
+        "closing the last open line appends order.fulfilled once"
+    );
+    let fetched = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(fetched["state"], "fulfilled");
+    assert_eq!(fetched["fulfillment_ref"], "MANUAL-LAST-LINE");
+    assert_eq!(line_ids_in_order(&fetched), first_ids);
+}
+
+#[tokio::test]
+async fn cancelled_line_counts_as_closed_when_the_remaining_line_fulfills() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Cancelled Closed Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-CC-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-CC-002", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-cancelled-closed-1",
+        "place-cancelled-closed-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+    let line_b = line_by_warehouse(&paid, &warehouse_b)["id"]
+        .as_str()
+        .expect("line b")
+        .to_owned();
+
+    storage_postgres::sqlx::query(
+        "UPDATE order_lines SET fulfillment_state = 'cancelled' WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&line_b).expect("line b uuid"))
+    .execute(store.pool())
+    .await
+    .expect("cancelled line state");
+
+    let closed = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-REMAINING",
+        json!([line_a]),
+        "cancelled-closed-1",
+    )
+    .await;
+    assert_eq!(
+        closed.status, 200,
+        "the remaining open line must fulfill beside a cancelled line"
+    );
+    let completed: Value = serde_json::from_slice(&closed.body).expect("completed json");
+    assert_eq!(completed["state"], "fulfilled");
+    assert_eq!(completed["fulfillment_ref"], "MANUAL-REMAINING");
+    assert_eq!(
+        line_by_warehouse(&completed, &warehouse_a)["fulfillment_state"],
+        "fulfilled"
+    );
+    assert_eq!(
+        line_by_warehouse(&completed, &warehouse_b)["fulfillment_state"],
+        "cancelled"
+    );
+}
+
+#[tokio::test]
+async fn one_line_order_fulfills_and_replay_does_not_emit_again() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "One Line Complete Vendor").await;
+    let (product_id, warehouse_id) = seed_catalog(&store, &cookie, vendor, "SKU-OL-001", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-one-complete-1",
+        "place-one-complete-1",
+        json!([{"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 1}]),
+    )
+    .await;
+    let line_id = paid["lines"][0]["id"]
+        .as_str()
+        .expect("one line")
+        .to_owned();
+    let fulfilled_before = fulfilled_event_count(&store, &cookie).await;
+
+    let first = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-ONE-LINE",
+        json!([line_id]),
+        "one-line-complete",
+    )
+    .await;
+    assert_eq!(first.status, 200, "the single line must fulfill");
+    let completed: Value = serde_json::from_slice(&first.body).expect("completed json");
+    assert_eq!(completed["state"], "fulfilled");
+    assert_eq!(completed["fulfillment_ref"], "MANUAL-ONE-LINE");
+    assert_eq!(
+        completed["lines"][0]["fulfillment_state"], "fulfilled",
+        "the single line is closed"
+    );
+    assert_eq!(
+        fulfilled_event_count(&store, &cookie).await,
+        fulfilled_before + 1
+    );
+
+    let replay = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-ONE-LINE",
+        json!([line_id]),
+        "one-line-complete",
+    )
+    .await;
+    assert_eq!(replay.status, 200, "the same key must replay");
+    assert_eq!(
+        fulfilled_event_count(&store, &cookie).await,
+        fulfilled_before + 1,
+        "replaying the closing key must not append a second order.fulfilled"
+    );
+}
