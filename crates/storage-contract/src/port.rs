@@ -510,3 +510,106 @@ pub trait CatalogInventoryPort {
         reservation_id: Uuid,
     ) -> impl Future<Output = Result<Option<StockReservationRow>, PersistError>> + Send;
 }
+
+/// Persisted commerce order row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderRow {
+    /// Order UUID.
+    pub id: Uuid,
+    /// Owning vendor UUID.
+    pub vendor_id: Uuid,
+    /// Fulfillment warehouse UUID.
+    pub warehouse_id: Uuid,
+    /// Ordered product UUID.
+    pub product_id: Uuid,
+    /// Ordered unit quantity.
+    pub quantity: i64,
+    /// ISO 4217 currency code.
+    pub currency: String,
+    /// Subtotal in minor currency units.
+    pub subtotal_minor: i64,
+    /// Tax in minor currency units.
+    pub tax_minor: i64,
+    /// Total in minor currency units.
+    pub total_minor: i64,
+    /// Linked durable stock reservation UUID.
+    pub reservation_id: Uuid,
+    /// Order FSM state (`pending`, `paid`, `fulfilled`, `cancelled`).
+    pub state: String,
+    /// Optional payment reference recorded on pay.
+    pub payment_ref: Option<String>,
+    /// Optional fulfillment reference recorded on fulfill.
+    pub fulfillment_ref: Option<String>,
+    /// Caller-supplied idempotency key.
+    pub idempotency_key: String,
+}
+
+/// Persisted transactional outbox event row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxEventRow {
+    /// Event UUID.
+    pub id: Uuid,
+    /// Event topic (e.g., `order.created`, `order.paid`).
+    pub topic: String,
+    /// JSON payload.
+    pub payload: serde_json::Value,
+}
+
+/// Read-only audit event projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRecordRow {
+    /// Event UUID.
+    pub id: Uuid,
+    /// Actor identifier.
+    pub actor: String,
+    /// Action name.
+    pub action: String,
+    /// Subject identifier.
+    pub subject: String,
+}
+
+/// Transactional order FSM, outbox, and audit-read persistence port.
+pub trait OrderOutboxPort {
+    /// Inserts a new order row, returning an existing row if `idempotency_key` already exists.
+    fn create_order(
+        &mut self,
+        row: &OrderRow,
+    ) -> impl Future<Output = Result<OrderRow, PersistError>> + Send;
+
+    /// Loads one order by UUID.
+    fn get_order(
+        &mut self,
+        id: Uuid,
+    ) -> impl Future<Output = Result<Option<OrderRow>, PersistError>> + Send;
+
+    /// Lists orders ordered by creation time descending.
+    fn list_orders(&mut self) -> impl Future<Output = Result<Vec<OrderRow>, PersistError>> + Send;
+
+    /// Transitions an order from `expected_state` to `next_state`, updating optional refs.
+    /// Returns `Ok(None)` if the order does not exist or is not in `expected_state`.
+    fn transition_order_state(
+        &mut self,
+        id: Uuid,
+        expected_state: &str,
+        next_state: &str,
+        payment_ref: Option<&str>,
+        fulfillment_ref: Option<&str>,
+    ) -> impl Future<Output = Result<Option<OrderRow>, PersistError>> + Send;
+
+    /// Appends an event to the transactional outbox inside the active transaction.
+    fn append_outbox_event(
+        &mut self,
+        event: &OutboxEventRow,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Lists outbox events ordered by creation time ascending.
+    fn list_outbox_events(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<OutboxEventRow>, PersistError>> + Send;
+
+    /// Lists recent audit events ordered by creation time descending.
+    fn list_audit_records(
+        &mut self,
+        limit: i64,
+    ) -> impl Future<Output = Result<Vec<AuditRecordRow>, PersistError>> + Send;
+}

@@ -12,6 +12,7 @@ mod admin;
 mod catalog;
 mod config;
 mod health;
+mod orders;
 mod plugins;
 mod session;
 
@@ -76,6 +77,16 @@ pub fn router(state: AppState) -> Router {
             "/v1/reservations/{id}/commit",
             post(catalog::commit_reservation_route),
         )
+        .route(
+            "/v1/orders",
+            post(orders::create_order_route).get(orders::list_orders_route),
+        )
+        .route("/v1/orders/{id}", get(orders::get_order_route))
+        .route("/v1/orders/{id}/pay", post(orders::pay_order_route))
+        .route("/v1/orders/{id}/fulfill", post(orders::fulfill_order_route))
+        .route("/v1/orders/{id}/cancel", post(orders::cancel_order_route))
+        .route("/v1/outbox", get(orders::list_outbox_route))
+        .route("/v1/audit", get(orders::list_audit_route))
         .route("/v1/plugins/inspect", post(plugins::inspect_plugin_route))
         .route("/v1/plugins/install", post(plugins::install_plugin_route))
         .layer(SetSensitiveRequestHeadersLayer::new(vec![

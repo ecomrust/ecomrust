@@ -567,7 +567,7 @@ pub(crate) async fn commit_reservation_route(
     }
 }
 
-async fn require_permission(
+pub(crate) async fn require_permission(
     state: &AppState,
     headers: &HeaderMap,
     permission: Permission,

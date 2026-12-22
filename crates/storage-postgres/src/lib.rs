@@ -9,6 +9,7 @@
 mod catalog;
 mod error_map;
 mod identity;
+mod orders;
 mod plugins;
 mod pool;
 mod tx;
