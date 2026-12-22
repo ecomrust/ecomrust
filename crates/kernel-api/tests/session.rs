@@ -2,13 +2,41 @@
 
 mod common;
 
+use std::sync::LazyLock;
+
+use auth_email::hash_password;
 use common::{Call, migrated_store, oneshot, session_cookie};
 use serde_json::{Value, json};
+use storage_contract::{IdentityPort, StoragePort, StorageTx, UserStatus};
+use storage_postgres::PgStore;
+use uuid::Uuid;
 
 const PASSWORD: &str = "correct horse battery staple";
 
+static STAFF_PHC: LazyLock<String> = LazyLock::new(|| {
+    hash_password(PASSWORD).expect("staff test password must hash")
+});
+
 fn email() -> String {
     format!("{}@example.test", common::fake_id())
+}
+
+async fn seed_staff(store: &PgStore, address: &str) {
+    let mut tx = StoragePort::begin(store)
+        .await
+        .unwrap_or_else(|e| panic!("begin: {e}"));
+    IdentityPort::insert_user(
+        &mut tx,
+        Uuid::now_v7(),
+        address,
+        &STAFF_PHC,
+        UserStatus::Active,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("insert user: {e}"));
+    StorageTx::commit(tx)
+        .await
+        .unwrap_or_else(|e| panic!("commit user: {e}"));
 }
 
 fn json_body(call: &Call) -> Value {
@@ -25,6 +53,7 @@ fn json_body(call: &Call) -> Value {
 async fn login_sets_httponly_lax_cookie_and_does_not_echo_the_token() {
     let (store, _schema) = migrated_store().await;
     let address = email();
+    seed_staff(&store, &address).await;
     let response = oneshot(
         &store,
         "POST",
@@ -61,6 +90,7 @@ async fn login_sets_httponly_lax_cookie_and_does_not_echo_the_token() {
 async fn whoami_returns_user_id_and_email_only() {
     let (store, _schema) = migrated_store().await;
     let address = email();
+    seed_staff(&store, &address).await;
     let login = oneshot(
         &store,
         "POST",
@@ -95,6 +125,7 @@ async fn whoami_returns_user_id_and_email_only() {
 async fn logout_invalidates_the_cookie() {
     let (store, _schema) = migrated_store().await;
     let address = email();
+    seed_staff(&store, &address).await;
     let login = oneshot(
         &store,
         "POST",
@@ -116,8 +147,8 @@ async fn logout_invalidates_the_cookie() {
 #[tokio::test]
 async fn missing_cookie_is_unauthorized_and_health_stays_public() {
     let (store, _schema) = migrated_store().await;
-    let vendors = oneshot(&store, "GET", "/v1/vendors", None, None).await;
-    assert_eq!(vendors.status, 401, "a privileged route without a cookie");
+    let probe = oneshot(&store, "GET", "/v1/session", None, None).await;
+    assert_eq!(probe.status, 401, "a session probe without a cookie");
 
     let health = oneshot(&store, "GET", "/health", None, None).await;
     assert_eq!(health.status, 200, "GET /health stays public");
