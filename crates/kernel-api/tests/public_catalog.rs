@@ -1052,3 +1052,250 @@ async fn staff_media_list_unchanged() {
         "staff list keeps checksum"
     );
 }
+
+fn stored_media_path(dir: &std::path::Path, storage_key: &str) -> std::path::PathBuf {
+    dir.join(storage_key)
+}
+
+#[tokio::test]
+async fn download_public_media() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.write"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Download Media Stall").await;
+    let product_id = Uuid::now_v7();
+    insert_product(
+        &store,
+        product_id,
+        vendor,
+        "SKU-FAKE-DOWNLOAD-MEDIA",
+        "Fake Download Media",
+        true,
+    )
+    .await;
+    let dir = media_dir_for_test();
+    let attached = attach_fake_media(&store, &dir, &cookie, product_id, FAKE_MEDIA).await;
+    let media_id = attached["id"].as_str().expect("media id");
+    let storage_key = attached["storage_key"].as_str().expect("storage key");
+
+    let downloaded = oneshot_raw(
+        &store,
+        Some(&dir),
+        "GET",
+        &format!("/v1/store/products/{product_id}/media/{media_id}/content"),
+        None,
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(downloaded.status, 200);
+    assert_eq!(downloaded.body, FAKE_MEDIA);
+    assert_eq!(downloaded.content_type.as_deref(), Some("image/png"));
+    assert_eq!(downloaded.content_type_options.as_deref(), Some("nosniff"));
+
+    let on_disk = std::fs::read(stored_media_path(&dir, storage_key)).expect("stored bytes");
+    assert_eq!(on_disk, FAKE_MEDIA, "download must not change stored bytes");
+}
+
+#[tokio::test]
+async fn download_missing_file() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.write"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Missing File Stall").await;
+    let product_id = Uuid::now_v7();
+    insert_product(
+        &store,
+        product_id,
+        vendor,
+        "SKU-FAKE-MISSING-FILE",
+        "Fake Missing File",
+        true,
+    )
+    .await;
+    let dir = media_dir_for_test();
+    let attached = attach_fake_media(&store, &dir, &cookie, product_id, FAKE_MEDIA).await;
+    let media_id = attached["id"].as_str().expect("media id");
+    let storage_key = attached["storage_key"].as_str().expect("storage key");
+    std::fs::remove_file(stored_media_path(&dir, storage_key)).expect("remove stored file");
+
+    let downloaded = oneshot_raw(
+        &store,
+        Some(&dir),
+        "GET",
+        &format!("/v1/store/products/{product_id}/media/{media_id}/content"),
+        None,
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(downloaded.status, 404);
+    assert_ne!(
+        downloaded.body, FAKE_MEDIA,
+        "missing file must not return the original bytes"
+    );
+}
+
+#[tokio::test]
+async fn download_other_product_media() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.write"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Foreign Media Stall").await;
+    let owner_id = Uuid::now_v7();
+    let other_id = Uuid::now_v7();
+    insert_product(
+        &store,
+        owner_id,
+        vendor,
+        "SKU-FAKE-MEDIA-OWNER",
+        "Fake Media Owner",
+        true,
+    )
+    .await;
+    insert_product(
+        &store,
+        other_id,
+        vendor,
+        "SKU-FAKE-MEDIA-OTHER",
+        "Fake Media Other",
+        true,
+    )
+    .await;
+    let dir = media_dir_for_test();
+    let attached = attach_fake_media(&store, &dir, &cookie, owner_id, FAKE_MEDIA).await;
+    let media_id = attached["id"].as_str().expect("media id");
+
+    let downloaded = oneshot_raw(
+        &store,
+        Some(&dir),
+        "GET",
+        &format!("/v1/store/products/{other_id}/media/{media_id}/content"),
+        None,
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(downloaded.status, 404);
+    assert_ne!(downloaded.body, FAKE_MEDIA);
+}
+
+#[tokio::test]
+async fn download_inactive_product() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Inactive Download Stall").await;
+    let inactive_id = Uuid::parse_str("00000000-0000-7000-8000-0000000000a1").expect("inactive id");
+    insert_product(
+        &store,
+        inactive_id,
+        vendor,
+        "SKU-FAKE-INACTIVE-DOWNLOAD",
+        "Fake Inactive Download",
+        false,
+    )
+    .await;
+    let media_id = Uuid::parse_str("00000000-0000-7000-8000-0000000000a2").expect("media id");
+    let dir = media_dir_for_test();
+
+    let downloaded = oneshot_raw(
+        &store,
+        Some(&dir),
+        "GET",
+        &format!("/v1/store/products/{inactive_id}/media/{media_id}/content"),
+        None,
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(downloaded.status, 404);
+    assert!(
+        downloaded.body.is_empty(),
+        "inactive product download body stays empty"
+    );
+}
+
+#[tokio::test]
+async fn download_missing_product() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Missing Download Stall").await;
+    let inactive_id = Uuid::parse_str("00000000-0000-7000-8000-0000000000a3").expect("inactive id");
+    insert_product(
+        &store,
+        inactive_id,
+        vendor,
+        "SKU-FAKE-MISSING-DOWNLOAD",
+        "Fake Missing Download",
+        false,
+    )
+    .await;
+    let missing_id = Uuid::now_v7();
+    let media_id = Uuid::parse_str("00000000-0000-7000-8000-0000000000a4").expect("media id");
+    let dir = media_dir_for_test();
+
+    let inactive = oneshot_raw(
+        &store,
+        Some(&dir),
+        "GET",
+        &format!("/v1/store/products/{inactive_id}/media/{media_id}/content"),
+        None,
+        None,
+        Vec::new(),
+    )
+    .await;
+    let missing = oneshot_raw(
+        &store,
+        Some(&dir),
+        "GET",
+        &format!("/v1/store/products/{missing_id}/media/{media_id}/content"),
+        None,
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(missing.status, 404);
+    assert!(
+        missing.body.is_empty(),
+        "missing product download body stays empty"
+    );
+    assert_eq!(missing.status, inactive.status);
+    assert_eq!(missing.body, inactive.body);
+}
+
+#[tokio::test]
+async fn public_media_metadata_route_absent() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.write"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Absent Metadata Stall").await;
+    let product_id = Uuid::now_v7();
+    insert_product(
+        &store,
+        product_id,
+        vendor,
+        "SKU-FAKE-ABSENT-METADATA",
+        "Fake Absent Metadata",
+        true,
+    )
+    .await;
+    let dir = media_dir_for_test();
+    let attached = attach_fake_media(&store, &dir, &cookie, product_id, FAKE_MEDIA).await;
+    let media_id = attached["id"].as_str().expect("media id");
+
+    let shown = oneshot_raw(
+        &store,
+        Some(&dir),
+        "GET",
+        &format!("/v1/store/products/{product_id}/media/{media_id}"),
+        None,
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(shown.status, 404);
+    let parsed: Result<Value, _> = serde_json::from_slice(&shown.body);
+    assert!(
+        parsed
+            .ok()
+            .and_then(|value| value.get("content_type").cloned())
+            .is_none(),
+        "public metadata route must not return a media object"
+    );
+}

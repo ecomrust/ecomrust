@@ -1,7 +1,8 @@
 //! HTTP API composition root for the ecomrust kernel.
 //!
-//! `GET /health`, `GET /v1/store/products`, `GET /v1/store/products/{id}`, and
-//! `GET /v1/store/products/{id}/media` stay public. Staff sign-in, the
+//! `GET /health`, `GET /v1/store/products`, `GET /v1/store/products/{id}`,
+//! `GET /v1/store/products/{id}/media`, and
+//! `GET /v1/store/products/{id}/media/{media_id}/content` stay public. Staff sign-in, the
 //! session probe, and sign-out are `POST`, `GET`, and `DELETE` `/v1/session`.
 //! Vendor and warehouse routes authorize the current grants before they read or
 //! write. OpenAPI and `/metrics` stay out.
@@ -51,7 +52,7 @@ const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum request handling timeout before returning `408 Request Timeout`.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Builds the Axum router: public health, the public product list, product read, and media list, staff session, and scoped staff routes.
+/// Builds the Axum router: public health, the public product list, product read, media list, and media download, staff session, and scoped staff routes.
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -88,6 +89,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/store/products/{id}/media",
             get(store::list_public_media_route),
+        )
+        .route(
+            "/v1/store/products/{id}/media/{media_id}/content",
+            get(store::get_public_media_content_route),
         )
         .route(
             "/v1/products",

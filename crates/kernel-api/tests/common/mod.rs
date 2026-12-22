@@ -155,7 +155,7 @@ impl Drop for SchemaGuard {
 
 use axum::body::Body;
 use axum::http::Request;
-use http::header::{CONTENT_TYPE, COOKIE, SET_COOKIE};
+use http::header::{CONTENT_TYPE, COOKIE, SET_COOKIE, X_CONTENT_TYPE_OPTIONS};
 use kernel_api::{AppState, router};
 use storage_postgres::PgStore;
 use tower::ServiceExt;
@@ -168,6 +168,17 @@ pub struct Call {
     pub body: Vec<u8>,
     /// First `Set-Cookie` header, when the response sent one.
     pub set_cookie: Option<String>,
+    /// Response `Content-Type`, when the response sent one.
+    pub content_type: Option<String>,
+    /// Response `X-Content-Type-Options`, when the response sent one.
+    pub content_type_options: Option<String>,
+}
+
+fn response_header(headers: &http::HeaderMap, name: http::header::HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
 }
 
 /// Operator token used by headquarters bootstrap tests.
@@ -260,6 +271,8 @@ async fn oneshot_with_bootstrap(
         .get(SET_COOKIE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let content_type = response_header(response.headers(), CONTENT_TYPE);
+    let content_type_options = response_header(response.headers(), X_CONTENT_TYPE_OPTIONS);
     let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
         .unwrap_or_else(|e| panic!("body {method} {uri}: {e}"));
@@ -267,6 +280,8 @@ async fn oneshot_with_bootstrap(
         status,
         body: bytes.to_vec(),
         set_cookie,
+        content_type,
+        content_type_options,
     }
 }
 
@@ -346,6 +361,8 @@ pub async fn oneshot_raw(
         .get(SET_COOKIE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let content_type = response_header(response.headers(), CONTENT_TYPE);
+    let content_type_options = response_header(response.headers(), X_CONTENT_TYPE_OPTIONS);
     let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
         .await
         .unwrap_or_else(|e| panic!("body {method} {uri}: {e}"));
@@ -353,5 +370,7 @@ pub async fn oneshot_raw(
         status,
         body: bytes.to_vec(),
         set_cookie,
+        content_type,
+        content_type_options,
     }
 }

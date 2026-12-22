@@ -103,16 +103,16 @@ enum Upload {
     },
 }
 
-fn problem(status: StatusCode, message: &str) -> Response {
+pub(crate) fn problem(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-fn io_failure(err: std::io::Error) -> Response {
+pub(crate) fn io_failure(err: std::io::Error) -> Response {
     tracing::error!(error = %err, "product media file operation failed");
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
-fn media_root(state: &AppState) -> Result<&Path, Response> {
+pub(crate) fn media_root(state: &AppState) -> Result<&Path, Response> {
     state.media_dir().ok_or_else(|| {
         problem(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -125,7 +125,7 @@ fn media_root(state: &AppState) -> Result<&Path, Response> {
 ///
 /// Empty, absolute, `.`, and `..` segments are rejected, so the resolved path
 /// stays inside the media directory.
-fn safe_relative_path(key: &str) -> Option<PathBuf> {
+pub(crate) fn safe_relative_path(key: &str) -> Option<PathBuf> {
     let path = Path::new(key);
     let ok = !key.trim().is_empty()
         && !path.is_absolute()

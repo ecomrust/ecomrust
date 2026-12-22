@@ -5,15 +5,18 @@ use std::collections::BTreeMap;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::http::header::{CONTENT_TYPE, HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use storage_contract::{
     CatalogInventoryPort, ProductMediaRow, ProductRow, ProductVariantRow, StoragePort, StorageTx,
 };
 use time::format_description::well_known::Rfc3339;
+use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 
 use crate::health::AppState;
+use crate::media::{io_failure, media_root, problem, safe_relative_path};
 
 /// Public variant JSON. `price_minor` is the variant price when set, otherwise the product price.
 #[derive(Debug, Serialize)]
@@ -229,4 +232,78 @@ pub(crate) async fn list_public_media_route(
     let _ = tx.commit().await;
     let views: Vec<PublicMediaView> = rows.into_iter().map(PublicMediaView::from).collect();
     (StatusCode::OK, Json(views)).into_response()
+}
+
+/// `GET /v1/store/products/{id}/media/{media_id}/content` — stored bytes for one active product.
+///
+/// A missing or inactive product returns the same empty `404` as the public product read.
+/// A missing file returns `404` and never invents bytes.
+pub(crate) async fn get_public_media_content_route(
+    State(state): State<AppState>,
+    Path((product_id, media_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let mut tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    match tx.find_product(product_id).await {
+        Ok(Some(row)) if row.active => {}
+        Ok(_) => {
+            let _ = tx.commit().await;
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to load public media product");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+    let media = match tx.find_product_media(product_id, media_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            let _ = tx.commit().await;
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to load public media");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let _ = tx.commit().await;
+
+    let root = match media_root(&state) {
+        Ok(root) => root,
+        Err(response) => return response,
+    };
+    let Some(relative) = safe_relative_path(&media.storage_key) else {
+        tracing::error!("stored media key is not a safe relative path");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    let mut file = match tokio::fs::File::open(root.join(relative)).await {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::error!(media_id = %media_id, "stored media bytes are missing");
+            return problem(StatusCode::NOT_FOUND, "media bytes are not available");
+        }
+        Err(err) => return io_failure(err),
+    };
+    let mut bytes = Vec::new();
+    if let Err(err) = file.read_to_end(&mut bytes).await {
+        return io_failure(err);
+    }
+    let Ok(content_type) = HeaderValue::from_str(&media.content_type) else {
+        tracing::error!(media_id = %media_id, "stored media content type is not a valid header");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    (
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, content_type),
+            (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        ],
+        bytes,
+    )
+        .into_response()
 }
