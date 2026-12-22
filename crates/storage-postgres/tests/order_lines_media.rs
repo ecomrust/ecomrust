@@ -6,6 +6,9 @@
 mod common;
 
 use common::{SchemaGuard, fake_id, require_database_url};
+use sqlx::Connection;
+use sqlx::Row;
+use sqlx::postgres::PgConnection;
 use storage_contract::{
     CatalogInventoryPort, OrderLineRow, OrderOutboxPort, OrderRow, PersistError, ProductMediaRow,
     ProductRow, ReserveOutcome, StockReservationRow, StoragePort, StorageTx, WarehouseRow,
@@ -509,4 +512,147 @@ async fn line_fulfillment_columns_round_trip_and_backfill_only_fulfilled_orders(
     StorageTx::rollback(tx)
         .await
         .unwrap_or_else(|e| panic!("rollback open-state read: {e}"));
+}
+
+#[tokio::test]
+async fn migration_0014_backfills_lines_that_existed_before_the_migration() {
+    let url = require_database_url();
+    let schema = SchemaGuard::create().await;
+    let mut conn = PgConnection::connect(&url)
+        .await
+        .unwrap_or_else(|e| panic!("connect: {e}"));
+    let search_path = format!("SET search_path TO \"{}\"", schema.name());
+    // SAFETY: SchemaGuard names are ascii alphanumeric plus underscore.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(search_path))
+        .execute(&mut conn)
+        .await
+        .unwrap_or_else(|e| panic!("search_path: {e}"));
+
+    let migrations = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&migrations)
+        .unwrap_or_else(|e| panic!("read migrations: {e}"))
+        .map(|entry| {
+            entry
+                .unwrap_or_else(|e| panic!("migration entry: {e}"))
+                .path()
+        })
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("sql"))
+        .collect();
+    files.sort();
+    let migration = files
+        .iter()
+        .find(|path| {
+            path.file_name().and_then(|name| name.to_str()) == Some("0014_line_fulfillment.sql")
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("0014 migration must exist"));
+    for path in files.iter().filter(|path| *path < &migration) {
+        let sql = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        // SAFETY: migration files are the committed schema scripts.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap_or_else(|e| panic!("apply {}: {e}", path.display()));
+    }
+
+    let vendor_id = Uuid::now_v7();
+    let product_id = Uuid::now_v7();
+    let warehouse_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO products (id, vendor_id, sku, title, currency, price_minor, active) \
+         VALUES ($1, $2, $3, 'Fake backfill product', 'USD', 500, true)",
+    )
+    .bind(product_id)
+    .bind(vendor_id)
+    .bind(format!("SKU-{}", fake_id()))
+    .execute(&mut conn)
+    .await
+    .unwrap_or_else(|e| panic!("insert product: {e}"));
+    sqlx::query(
+        "INSERT INTO catalog_warehouses (id, vendor_id, code, name) \
+         VALUES ($1, $2, $3, 'Fake backfill warehouse')",
+    )
+    .bind(warehouse_id)
+    .bind(vendor_id)
+    .bind(format!("WH-{}", fake_id()))
+    .execute(&mut conn)
+    .await
+    .unwrap_or_else(|e| panic!("insert warehouse: {e}"));
+
+    let fulfilled_order = Uuid::now_v7();
+    let paid_order = Uuid::now_v7();
+    let fulfilled_line = Uuid::now_v7();
+    let paid_line = Uuid::now_v7();
+    for (order_id, state, fulfillment_ref) in [
+        (fulfilled_order, "fulfilled", Some("SHIP-PRE-0014")),
+        (paid_order, "paid", None),
+    ] {
+        sqlx::query(
+            "INSERT INTO orders (id, vendor_id, currency, subtotal_minor, tax_minor, total_minor, state, fulfillment_ref, idempotency_key) \
+             VALUES ($1, $2, 'USD', 500, 50, 550, $3, $4, $5)",
+        )
+        .bind(order_id)
+        .bind(vendor_id)
+        .bind(state)
+        .bind(fulfillment_ref)
+        .bind(format!("pre-0014-{}", fake_id()))
+        .execute(&mut conn)
+        .await
+        .unwrap_or_else(|e| panic!("insert {state} order: {e}"));
+    }
+    for (line_id, order_id) in [(fulfilled_line, fulfilled_order), (paid_line, paid_order)] {
+        sqlx::query(
+            "INSERT INTO order_lines (id, order_id, product_id, warehouse_id, quantity, unit_price_minor, line_subtotal_minor) \
+             VALUES ($1, $2, $3, $4, 1, 500, 500)",
+        )
+        .bind(line_id)
+        .bind(order_id)
+        .bind(product_id)
+        .bind(warehouse_id)
+        .execute(&mut conn)
+        .await
+        .unwrap_or_else(|e| panic!("insert pre-migration line: {e}"));
+    }
+
+    let sql = std::fs::read_to_string(&migration).unwrap_or_else(|e| panic!("read 0014: {e}"));
+    // SAFETY: 0014 is the committed additive migration.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut conn)
+        .await
+        .unwrap_or_else(|e| panic!("apply 0014: {e}"));
+
+    let fulfilled = sqlx::query(
+        "SELECT fulfillment_state, fulfillment_ref, fulfilled_at FROM order_lines WHERE id = $1",
+    )
+    .bind(fulfilled_line)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap_or_else(|e| panic!("read fulfilled line: {e}"));
+    assert_eq!(fulfilled.get::<String, _>("fulfillment_state"), "fulfilled");
+    assert_eq!(
+        fulfilled
+            .get::<Option<String>, _>("fulfillment_ref")
+            .as_deref(),
+        Some("SHIP-PRE-0014")
+    );
+    assert!(
+        fulfilled
+            .get::<Option<time::OffsetDateTime>, _>("fulfilled_at")
+            .is_some()
+    );
+
+    let paid = sqlx::query(
+        "SELECT fulfillment_state, fulfillment_ref, fulfilled_at FROM order_lines WHERE id = $1",
+    )
+    .bind(paid_line)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap_or_else(|e| panic!("read paid line: {e}"));
+    assert_eq!(paid.get::<String, _>("fulfillment_state"), "open");
+    assert_eq!(paid.get::<Option<String>, _>("fulfillment_ref"), None);
+    assert_eq!(
+        paid.get::<Option<time::OffsetDateTime>, _>("fulfilled_at"),
+        None
+    );
 }
