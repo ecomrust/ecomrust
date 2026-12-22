@@ -773,3 +773,281 @@ async fn order_vendor_rbac_and_input_validation() {
         403
     );
 }
+
+/// Creates a fake product, a fake warehouse, and inventory for one test schema.
+/// Returns `(product_id, warehouse_id)` as strings, the shape the JSON uses.
+async fn seed_catalog(
+    store: &storage_postgres::PgStore,
+    cookie: &str,
+    vendor_id: Uuid,
+    sku: &str,
+    on_hand: i64,
+) -> (String, String) {
+    let prod: Value = serde_json::from_slice(
+        &oneshot(
+            store,
+            "POST",
+            "/v1/products",
+            Some(cookie),
+            Some(
+                &json!({
+                    "vendor_id": vendor_id,
+                    "sku": sku,
+                    "title": "Fake line product",
+                    "currency": "USD",
+                    "price_minor": 1000
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    let product_id = prod["id"].as_str().expect("product_id").to_owned();
+
+    let wh: Value = serde_json::from_slice(
+        &oneshot(
+            store,
+            "POST",
+            "/v1/catalog/warehouses",
+            Some(cookie),
+            Some(
+                &json!({
+                    "vendor_id": vendor_id,
+                    "code": format!("WH-{sku}"),
+                    "name": "Fake line warehouse"
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    let warehouse_id = wh["id"].as_str().expect("warehouse_id").to_owned();
+
+    let inv_uri = format!("/v1/inventory/{warehouse_id}/{product_id}");
+    assert_eq!(
+        oneshot(
+            store,
+            "PUT",
+            &inv_uri,
+            Some(cookie),
+            Some(&json!({ "on_hand": on_hand }).to_string()),
+        )
+        .await
+        .status,
+        200
+    );
+    (product_id, warehouse_id)
+}
+
+#[tokio::test]
+async fn compat_create_persists_one_order_line_and_returns_it() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(
+        &store,
+        &[
+            "catalog.read",
+            "catalog.write",
+            "inventory.manage",
+            "order.read",
+            "order.write",
+        ],
+    )
+    .await;
+    let vendor_id = Uuid::now_v7();
+    let (product_id, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor_id, "SKU-LINE-001", 10).await;
+
+    let create = oneshot(
+        &store,
+        "POST",
+        "/v1/orders",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "warehouse_id": warehouse_id,
+                "product_id": product_id,
+                "quantity": 2,
+                "idempotency_key": "line-idem-1"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(create.status, 201);
+    let order: Value = serde_json::from_slice(&create.body).expect("json");
+    let order_id_text = order["id"].as_str().expect("order_id").to_owned();
+    assert_eq!(order["state"], "pending");
+    assert_eq!(order["warehouse_id"], warehouse_id.as_str());
+    assert_eq!(order["product_id"], product_id.as_str());
+    assert_eq!(order["quantity"], 2);
+    let reservation_text = order["reservation_id"].as_str().expect("reservation_id");
+
+    // The create response carries the single line that was written with the order.
+    let created_lines = order["lines"].as_array().expect("create lines");
+    assert_eq!(created_lines.len(), 1);
+    assert_eq!(created_lines[0]["product_id"], product_id.as_str());
+    assert_eq!(created_lines[0]["warehouse_id"], warehouse_id.as_str());
+    assert_eq!(created_lines[0]["quantity"], 2);
+    assert_eq!(created_lines[0]["unit_price_minor"], 1000);
+    assert_eq!(created_lines[0]["line_subtotal_minor"], 2000);
+    assert_eq!(created_lines[0]["reservation_id"], reservation_text);
+
+    // GET returns the same line and keeps the one-line scalars populated.
+    let get = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/orders/{order_id_text}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(get.status, 200);
+    let fetched: Value = serde_json::from_slice(&get.body).expect("json");
+    assert_eq!(fetched["quantity"], 2);
+    assert_eq!(fetched["warehouse_id"], warehouse_id.as_str());
+    assert_eq!(fetched["product_id"], product_id.as_str());
+    assert_eq!(fetched["reservation_id"], reservation_text);
+    let fetched_lines = fetched["lines"].as_array().expect("get lines");
+    assert_eq!(
+        fetched_lines.len(),
+        1,
+        "one-line order must expose exactly one line"
+    );
+    assert_eq!(fetched_lines[0]["reservation_id"], reservation_text);
+
+    // Storage holds exactly one row for the order.
+    let order_uuid: Uuid = order_id_text.parse().expect("uuid");
+    let mut tx = storage_contract::StoragePort::begin(&store)
+        .await
+        .expect("begin");
+    let stored = <storage_postgres::PgTx as storage_contract::OrderOutboxPort>::list_order_lines(
+        &mut tx, order_uuid,
+    )
+    .await
+    .expect("list lines");
+    assert_eq!(
+        stored.len(),
+        1,
+        "compatibility create must write exactly one line"
+    );
+    assert_eq!(stored[0].quantity, 2);
+    assert_eq!(stored[0].line_subtotal_minor, 2000);
+    storage_contract::StorageTx::rollback(tx)
+        .await
+        .expect("rollback");
+}
+
+#[tokio::test]
+async fn compat_pay_commits_and_cancel_releases_only_their_own_line_reservation() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(
+        &store,
+        &[
+            "catalog.read",
+            "catalog.write",
+            "inventory.manage",
+            "order.read",
+            "order.write",
+        ],
+    )
+    .await;
+    let vendor_id = Uuid::now_v7();
+    let (product_id, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor_id, "SKU-LINE-002", 10).await;
+    let inv_uri = format!("/v1/inventory/{warehouse_id}/{product_id}");
+
+    let place = |key: &'static str, quantity: i64| {
+        json!({
+            "vendor_id": vendor_id,
+            "warehouse_id": warehouse_id,
+            "product_id": product_id,
+            "quantity": quantity,
+            "idempotency_key": key
+        })
+        .to_string()
+    };
+
+    let first = oneshot(
+        &store,
+        "POST",
+        "/v1/orders",
+        Some(&cookie),
+        Some(&place("line-pay-a", 2)),
+    )
+    .await;
+    assert_eq!(first.status, 201);
+    let first: Value = serde_json::from_slice(&first.body).expect("json");
+    let first_id = first["id"].as_str().expect("first id").to_owned();
+
+    let second = oneshot(
+        &store,
+        "POST",
+        "/v1/orders",
+        Some(&cookie),
+        Some(&place("line-cancel-b", 3)),
+    )
+    .await;
+    assert_eq!(second.status, 201);
+    let second: Value = serde_json::from_slice(&second.body).expect("json");
+    let second_id = second["id"].as_str().expect("second id").to_owned();
+
+    let reserved_both: Value = serde_json::from_slice(
+        &oneshot(&store, "GET", &inv_uri, Some(&cookie), None)
+            .await
+            .body,
+    )
+    .expect("json");
+    assert_eq!(
+        reserved_both["reserved"], 5,
+        "both orders hold their line reservation"
+    );
+
+    let paid = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{first_id}/pay"),
+        Some(&cookie),
+        Some(&json!({"payment_ref": "pay-line-a"}).to_string()),
+    )
+    .await;
+    assert_eq!(paid.status, 200);
+
+    let after_pay: Value = serde_json::from_slice(
+        &oneshot(&store, "GET", &inv_uri, Some(&cookie), None)
+            .await
+            .body,
+    )
+    .expect("json");
+    assert_eq!(after_pay["on_hand"], 8, "pay deducts only the paid line");
+    assert_eq!(
+        after_pay["reserved"], 3,
+        "pay leaves the other reservation held"
+    );
+
+    let cancelled = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{second_id}/cancel"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(cancelled.status, 200);
+
+    let after_cancel: Value = serde_json::from_slice(
+        &oneshot(&store, "GET", &inv_uri, Some(&cookie), None)
+            .await
+            .body,
+    )
+    .expect("json");
+    assert_eq!(after_cancel["on_hand"], 8, "cancel never touches on_hand");
+    assert_eq!(
+        after_cancel["reserved"], 0,
+        "cancel releases only the cancelled line"
+    );
+}
