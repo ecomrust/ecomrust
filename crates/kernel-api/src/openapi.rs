@@ -155,7 +155,7 @@ fn order_draft_paths() -> Value {
             },
             "/v1/order-drafts/{id}": {
                 "get": { "summary": "Get a draft with its lines. Returns 404 for orders that are not drafts." },
-                "put": { "summary": "Replace all draft lines and recompute totals using current prices. Rejects empty lines (400), another vendor's product, variant, or warehouse (422), and mixed currencies (422). Reserves no stock. Returns 409 if the order is not a draft." }
+                "put": { "summary": "Replace all draft lines and recompute totals using current prices. Clears shipping when the chosen quote currency no longer matches the order. Rejects empty lines (400), another vendor's product, variant, or warehouse (422), and mixed currencies (422). Reserves no stock. Returns 409 if the order is not a draft." }
             },
             "/v1/order-drafts/{id}/place": {
                 "post": { "summary": "Place a draft: snapshot prices, reserve stock per line in one transaction, and move the order to pending. Requires an idempotency_key; a repeat with the same key returns the placed order (200). Returns 422 for a draft with no lines and 409 when stock is insufficient (nothing is reserved)." }

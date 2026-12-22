@@ -196,11 +196,31 @@ fn totals(priced: &[PricedLine], tax_bps: i64) -> (String, i64, i64, serde_json:
     (currency, subtotal, tax_minor, tax_lines, total)
 }
 
-/// Recomputes discount, tax, and total from the promotion and shipping already stored on the order.
+/// Keeps stored shipping only when the chosen quote still matches the order currency.
+async fn shipping_for_currency(
+    tx: &mut storage_postgres::PgTx,
+    row: &OrderRow,
+    currency: &str,
+) -> Result<(i64, Option<Uuid>), PersistError> {
+    let Some(quote_id) = row.shipping_quote_id else {
+        if row.shipping_minor == 0 || row.currency == currency {
+            return Ok((row.shipping_minor, None));
+        }
+        return Ok((0, None));
+    };
+    let quotes = tx.list_shipping_quotes(row.id).await?;
+    match quotes.into_iter().find(|quote| quote.id == quote_id) {
+        Some(quote) if quote.currency == currency => Ok((row.shipping_minor, Some(quote_id))),
+        _ => Ok((0, None)),
+    }
+}
+
+/// Recomputes discount, tax, and total from the promotion and the shipping kept for this currency.
 async fn recomputed_adjustments(
     tx: &mut storage_postgres::PgTx,
     row: &OrderRow,
     subtotal_minor: i64,
+    shipping_minor: i64,
 ) -> Result<(i64, i64, serde_json::Value, i64), PersistError> {
     let promotion = match row.promotion_id {
         Some(id) => tx.find_promotion(id).await?,
@@ -210,7 +230,7 @@ async fn recomputed_adjustments(
         subtotal_minor,
         i64::from(row.tax_bps),
         promotion.as_ref(),
-        row.shipping_minor,
+        shipping_minor,
     ))
 }
 
@@ -520,8 +540,16 @@ pub async fn replace_draft_route(
     }
 
     let (currency, subtotal_minor, _, _, _) = totals(&priced, i64::from(row.tax_bps));
+    let (shipping_minor, shipping_quote_id) =
+        match shipping_for_currency(&mut tx, &row, &currency).await {
+            Ok(values) => values,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return internal(e);
+            }
+        };
     let (discount_minor, tax_minor, tax_lines, total_minor) =
-        match recomputed_adjustments(&mut tx, &row, subtotal_minor).await {
+        match recomputed_adjustments(&mut tx, &row, subtotal_minor, shipping_minor).await {
             Ok(values) => values,
             Err(e) => {
                 let _ = tx.rollback().await;
@@ -544,8 +572,8 @@ pub async fn replace_draft_route(
         place_idempotency_key: None,
         promotion_id: row.promotion_id,
         discount_minor,
-        shipping_minor: row.shipping_minor,
-        shipping_quote_id: row.shipping_quote_id,
+        shipping_minor,
+        shipping_quote_id,
     };
     let updated = match tx.update_draft_order(&update).await {
         Ok(Some(o)) => o,
@@ -696,8 +724,16 @@ pub async fn place_draft_route(
     }
 
     let (currency, subtotal_minor, _, _, _) = totals(&priced, i64::from(row.tax_bps));
+    let (shipping_minor, shipping_quote_id) =
+        match shipping_for_currency(&mut tx, &row, &currency).await {
+            Ok(values) => values,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return internal(e);
+            }
+        };
     let (discount_minor, tax_minor, tax_lines, total_minor) =
-        match recomputed_adjustments(&mut tx, &row, subtotal_minor).await {
+        match recomputed_adjustments(&mut tx, &row, subtotal_minor, shipping_minor).await {
             Ok(values) => values,
             Err(e) => {
                 let _ = tx.rollback().await;
@@ -725,8 +761,8 @@ pub async fn place_draft_route(
         place_idempotency_key: Some(key),
         promotion_id: row.promotion_id,
         discount_minor,
-        shipping_minor: row.shipping_minor,
-        shipping_quote_id: row.shipping_quote_id,
+        shipping_minor,
+        shipping_quote_id,
     };
     let updated = match tx.update_draft_order(&update).await {
         Ok(Some(o)) => o,
