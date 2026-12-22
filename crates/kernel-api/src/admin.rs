@@ -10,14 +10,15 @@ use std::collections::BTreeSet;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use kernel::{
-    KernelError, Permission, ResourceRef, StaffPlacement, authorize_and_audit, clear_staff_roles,
-    hire_staff, load_session, open_vendor, open_vendor_group, open_warehouse,
+    KernelError, Permission, ResourceRef, StaffPlacement, authorize_and_audit,
+    bootstrap_headquarters, clear_staff_roles, hire_staff, list_vendor_ids, load_session,
+    load_staff_scope, open_vendor, open_vendor_group, open_warehouse, vendor_record_exists,
+    warehouse_record_exists,
 };
 use serde::{Deserialize, Serialize};
-use storage_postgres::sqlx::{self, PgPool};
 use tracing::{instrument, warn};
 use uuid::Uuid;
 
@@ -161,16 +162,10 @@ pub(crate) async fn get_vendor(
     {
         return response;
     }
-    match exists(
-        state.store().pool(),
-        "SELECT EXISTS(SELECT 1 FROM vendors WHERE id = $1)",
-        id,
-    )
-    .await
-    {
+    match vendor_record_exists(state.store(), id).await {
         Ok(true) => ok_id(id),
         Ok(false) => empty(StatusCode::NOT_FOUND),
-        Err(()) => failure("vendor lookup failed"),
+        Err(_) => failure("vendor lookup failed"),
     }
 }
 
@@ -208,8 +203,10 @@ pub(crate) async fn create_vendor_group(
 
 /// `POST /v1/vendors/{id}/employees` — headquarters hires vendor staff.
 ///
-/// The id `placeholder` with no cookie and `scope` `hq` opens the first
-/// headquarters account when none exists yet.
+/// The id `placeholder` with no cookie, `scope` `hq`, and a matching
+/// `X-Ecom-Bootstrap` header opens the first headquarters account when none
+/// exists yet. A missing or wrong token is 401. After a headquarters binding
+/// exists, that path stays 401.
 #[instrument(skip(state, headers, body))]
 pub(crate) async fn create_vendor_employee(
     State(state): State<AppState>,
@@ -218,7 +215,7 @@ pub(crate) async fn create_vendor_employee(
     Json(body): Json<HireBody>,
 ) -> Response {
     if vendor_id == "placeholder" && token_from_headers(&headers).is_none() {
-        return open_first_headquarters(&state, &body).await;
+        return open_first_headquarters(&state, &headers, &body).await;
     }
     let (user_id, scope) = match caller(&state, &headers).await {
         Ok(caller) => caller,
@@ -297,16 +294,10 @@ pub(crate) async fn get_warehouse(
     {
         return response;
     }
-    match exists(
-        state.store().pool(),
-        "SELECT EXISTS(SELECT 1 FROM warehouses WHERE id = $1)",
-        id,
-    )
-    .await
-    {
+    match warehouse_record_exists(state.store(), id).await {
         Ok(true) => ok_id(id),
         Ok(false) => empty(StatusCode::NOT_FOUND),
-        Err(()) => failure("warehouse lookup failed"),
+        Err(_) => failure("warehouse lookup failed"),
     }
 }
 
@@ -394,21 +385,57 @@ pub(crate) async fn clear_roles(
     }
 }
 
-async fn open_first_headquarters(state: &AppState, body: &HireBody) -> Response {
-    if body.scope.as_deref() != Some("hq") {
+/// Operator token required to open the first headquarters account.
+const BOOTSTRAP_HEADER: HeaderName = HeaderName::from_static("x-ecom-bootstrap");
+
+async fn open_first_headquarters(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &HireBody,
+) -> Response {
+    if !bootstrap_authorized(state, headers) || body.scope.as_deref() != Some("hq") {
         return empty(StatusCode::UNAUTHORIZED);
     }
-    let count = match sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM user_hq_scope")
-        .fetch_one(state.store().pool())
-        .await
+    match bootstrap_headquarters(
+        state.store(),
+        &body.email,
+        &body.password,
+        &body.permissions,
+    )
+    .await
     {
-        Ok(count) => count,
-        Err(_) => return failure("headquarters count failed"),
-    };
-    if count != 0 {
-        return empty(StatusCode::UNAUTHORIZED);
+        Ok(id) => created(id),
+        Err(KernelError::BootstrapClosed) => empty(StatusCode::UNAUTHORIZED),
+        Err(_) => failure("staff hire failed"),
     }
-    hire(state, body, StaffPlacement::Headquarters).await
+}
+
+/// Reports whether the request carries the configured operator bootstrap token.
+///
+/// A missing AppState token fails closed. The token is not logged.
+fn bootstrap_authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(expected) = state.bootstrap_token() else {
+        return false;
+    };
+    let Some(presented) = headers
+        .get(&BOOTSTRAP_HEADER)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    tokens_match(presented.as_bytes(), expected.as_bytes())
+}
+
+/// Compares bootstrap tokens without an early exit on the first differing byte.
+fn tokens_match(presented: &[u8], expected: &[u8]) -> bool {
+    let mut diff = presented.len() ^ expected.len();
+    let scan = expected.len().max(1);
+    for index in 0..scan {
+        let left = presented.get(index).copied().unwrap_or(0);
+        let right = expected.get(index).copied().unwrap_or(0);
+        diff |= usize::from(left ^ right);
+    }
+    diff == 0
 }
 
 async fn hire(state: &AppState, body: &HireBody, placement: StaffPlacement) -> Response {
@@ -435,9 +462,13 @@ async fn caller(state: &AppState, headers: &HeaderMap) -> Result<(Uuid, ScopeSet
         Err(err) if err.is_not_found() => return Err(empty(StatusCode::UNAUTHORIZED)),
         Err(_) => return Err(failure("session load failed")),
     };
-    let scope = match load_scope(state.store().pool(), subject.user_id).await {
-        Ok(scope) => scope,
-        Err(()) => return Err(failure("scope load failed")),
+    let scope = match load_staff_scope(state.store(), subject.user_id).await {
+        Ok(loaded) => ScopeSets {
+            hq: loaded.headquarters,
+            vendors: loaded.vendor_ids.into_iter().collect(),
+            warehouses: loaded.warehouse_ids.into_iter().collect(),
+        },
+        Err(_) => return Err(failure("scope load failed")),
     };
     Ok((subject.user_id, scope))
 }
@@ -466,49 +497,8 @@ async fn allow(
     }
 }
 
-async fn load_scope(pool: &PgPool, user_id: Uuid) -> Result<ScopeSets, ()> {
-    let hq = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM user_hq_scope WHERE user_id = $1)",
-    )
-    .bind(user_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|_| ())?;
-    let vendors =
-        sqlx::query_scalar::<_, Uuid>("SELECT vendor_id FROM user_vendor_scope WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_all(pool)
-            .await
-            .map_err(|_| ())?;
-    let warehouses = sqlx::query_scalar::<_, Uuid>(
-        "SELECT warehouse_id FROM user_warehouse_scope WHERE user_id = $1",
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|_| ())?;
-    Ok(ScopeSets {
-        hq,
-        vendors: vendors.into_iter().collect(),
-        warehouses: warehouses.into_iter().collect(),
-    })
-}
-
 async fn vendor_list(state: &AppState, only: Option<&[Uuid]>) -> Response {
-    let rows = match only {
-        None => {
-            sqlx::query_scalar::<_, Uuid>("SELECT id FROM vendors ORDER BY id")
-                .fetch_all(state.store().pool())
-                .await
-        }
-        Some(ids) => {
-            sqlx::query_scalar::<_, Uuid>("SELECT id FROM vendors WHERE id = ANY($1) ORDER BY id")
-                .bind(ids)
-                .fetch_all(state.store().pool())
-                .await
-        }
-    };
-    match rows {
+    match list_vendor_ids(state.store(), only).await {
         Ok(ids) => (
             StatusCode::OK,
             Json(IdList {
@@ -521,39 +511,19 @@ async fn vendor_list(state: &AppState, only: Option<&[Uuid]>) -> Response {
 }
 
 async fn require_vendor(state: &AppState, id: Uuid) -> Result<(), Response> {
-    match exists(
-        state.store().pool(),
-        "SELECT EXISTS(SELECT 1 FROM vendors WHERE id = $1)",
-        id,
-    )
-    .await
-    {
+    match vendor_record_exists(state.store(), id).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(empty(StatusCode::NOT_FOUND)),
-        Err(()) => Err(failure("vendor lookup failed")),
+        Err(_) => Err(failure("vendor lookup failed")),
     }
 }
 
 async fn require_warehouse(state: &AppState, id: Uuid) -> Result<(), Response> {
-    match exists(
-        state.store().pool(),
-        "SELECT EXISTS(SELECT 1 FROM warehouses WHERE id = $1)",
-        id,
-    )
-    .await
-    {
+    match warehouse_record_exists(state.store(), id).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(empty(StatusCode::NOT_FOUND)),
-        Err(()) => Err(failure("warehouse lookup failed")),
+        Err(_) => Err(failure("warehouse lookup failed")),
     }
-}
-
-async fn exists(pool: &PgPool, sql: &'static str, id: Uuid) -> Result<bool, ()> {
-    sqlx::query_scalar::<_, bool>(sql)
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .map_err(|_| ())
 }
 
 fn created(id: Uuid) -> Response {

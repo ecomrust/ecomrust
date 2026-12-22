@@ -254,7 +254,156 @@ where
     })?;
     let user_id = Uuid::now_v7();
     let mut tx = store.begin().await?;
-    tx.insert_user(user_id, email, &phc, UserStatus::Active)
+    hire_in_tx(
+        &mut tx,
+        user_id,
+        email,
+        &phc,
+        placement,
+        permission_keys,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(user_id)
+}
+
+/// Hires the first headquarters account under the bootstrap lock.
+///
+/// The lock, the headquarters check, and the hire share one transaction.
+/// A second caller waits, then sees the binding and returns
+/// [`KernelError::BootstrapClosed`].
+///
+/// # Errors
+///
+/// Returns [`KernelError::BootstrapClosed`] when a headquarters binding already
+/// exists. Returns [`KernelError::Persist`] when the password cannot be hashed
+/// or a write fails.
+#[tracing::instrument(skip(store, password, permission_keys))]
+pub async fn bootstrap_headquarters<S>(
+    store: &S,
+    email: &str,
+    password: &str,
+    permission_keys: &[String],
+) -> Result<Uuid, KernelError>
+where
+    S: storage_contract::StoragePort,
+    S::Tx: storage_contract::IdentityPort,
+{
+    let phc = auth_email::hash_password(password).map_err(|_| KernelError::Persist {
+        source: storage_contract::PersistError::other(std::io::Error::other(
+            "password could not be hashed",
+        )),
+    })?;
+    let user_id = Uuid::now_v7();
+    let mut tx = store.begin().await?;
+    tx.lock_staff_bootstrap().await?;
+    if tx.headquarters_exists().await? {
+        // Release the transaction advisory lock before returning.
+        tx.rollback().await?;
+        return Err(KernelError::BootstrapClosed);
+    }
+    hire_in_tx(
+        &mut tx,
+        user_id,
+        email,
+        &phc,
+        StaffPlacement::Headquarters,
+        permission_keys,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(user_id)
+}
+
+/// Loads scope bindings for `user_id` through the identity port.
+///
+/// # Errors
+///
+/// Returns [`KernelError::Persist`] when the read cannot finish.
+#[tracing::instrument(skip(store))]
+pub async fn load_staff_scope<S>(
+    store: &S,
+    user_id: Uuid,
+) -> Result<storage_contract::ActorScope, KernelError>
+where
+    S: storage_contract::StoragePort,
+    S::Tx: storage_contract::IdentityPort,
+{
+    let mut tx = store.begin().await?;
+    let scope = tx.load_actor_scope(user_id).await?;
+    tx.commit().await?;
+    Ok(scope)
+}
+
+/// Reports whether a vendor row exists.
+///
+/// # Errors
+///
+/// Returns [`KernelError::Persist`] when the read cannot finish.
+#[tracing::instrument(skip(store))]
+pub async fn vendor_record_exists<S>(store: &S, vendor_id: Uuid) -> Result<bool, KernelError>
+where
+    S: storage_contract::StoragePort,
+    S::Tx: storage_contract::IdentityPort,
+{
+    let mut tx = store.begin().await?;
+    let exists = tx.vendor_exists(vendor_id).await?;
+    tx.commit().await?;
+    Ok(exists)
+}
+
+/// Reports whether a warehouse row exists.
+///
+/// # Errors
+///
+/// Returns [`KernelError::Persist`] when the read cannot finish.
+#[tracing::instrument(skip(store))]
+pub async fn warehouse_record_exists<S>(
+    store: &S,
+    warehouse_id: Uuid,
+) -> Result<bool, KernelError>
+where
+    S: storage_contract::StoragePort,
+    S::Tx: storage_contract::IdentityPort,
+{
+    let mut tx = store.begin().await?;
+    let exists = tx.warehouse_exists(warehouse_id).await?;
+    tx.commit().await?;
+    Ok(exists)
+}
+
+/// Lists vendor ids, optionally restricted to `only`.
+///
+/// # Errors
+///
+/// Returns [`KernelError::Persist`] when the read cannot finish.
+#[tracing::instrument(skip(store, only))]
+pub async fn list_vendor_ids<S>(
+    store: &S,
+    only: Option<&[Uuid]>,
+) -> Result<Vec<Uuid>, KernelError>
+where
+    S: storage_contract::StoragePort,
+    S::Tx: storage_contract::IdentityPort,
+{
+    let mut tx = store.begin().await?;
+    let ids = tx.list_vendor_ids(only).await?;
+    tx.commit().await?;
+    Ok(ids)
+}
+
+async fn hire_in_tx<T>(
+    tx: &mut T,
+    user_id: Uuid,
+    email: &str,
+    password_phc: &str,
+    placement: StaffPlacement,
+    permission_keys: &[String],
+) -> Result<(), KernelError>
+where
+    T: storage_contract::IdentityPort + storage_contract::StorageTx,
+{
+    tx.insert_user(user_id, email, password_phc, UserStatus::Active)
         .await?;
     match placement {
         StaffPlacement::Headquarters => tx.bind_hq(user_id).await?,
@@ -274,9 +423,7 @@ where
         }
         tx.assign_user_role(user_id, role_id).await?;
     }
-    record_grant(&mut tx, user_id).await?;
-    tx.commit().await?;
-    Ok(user_id)
+    record_grant(tx, user_id).await
 }
 
 /// Inserts one brand and one vendor in the same transaction.

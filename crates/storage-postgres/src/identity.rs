@@ -4,7 +4,7 @@
 //! raw token.
 
 use sha2::{Digest, Sha256};
-use storage_contract::{IdentityPort, PersistError, StaffUser, UserStatus};
+use storage_contract::{ActorScope, IdentityPort, PersistError, StaffUser, UserStatus};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -395,4 +395,96 @@ impl IdentityPort for PgTx {
         self.bind_vendor(id, vendor_id).await?;
         Ok(())
     }
+
+    async fn lock_staff_bootstrap(&mut self) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(STAFF_BOOTSTRAP_LOCK)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    async fn headquarters_exists(&mut self) -> Result<bool, PersistError> {
+        let tx = self.tx_mut()?;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_hq_scope")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(count != 0)
+    }
+
+    async fn load_actor_scope(&mut self, user_id: Uuid) -> Result<ActorScope, PersistError> {
+        let tx = self.tx_mut()?;
+        let headquarters: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM user_hq_scope WHERE user_id = $1)",
+        )
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        let vendor_ids: Vec<Uuid> =
+            sqlx::query_scalar("SELECT vendor_id FROM user_vendor_scope WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(map_sqlx)?;
+        let warehouse_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT warehouse_id FROM user_warehouse_scope WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(ActorScope {
+            headquarters,
+            vendor_ids,
+            warehouse_ids,
+        })
+    }
+
+    async fn vendor_exists(&mut self, vendor_id: Uuid) -> Result<bool, PersistError> {
+        let tx = self.tx_mut()?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM vendors WHERE id = $1)")
+                .bind(vendor_id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(map_sqlx)?;
+        Ok(exists)
+    }
+
+    async fn warehouse_exists(&mut self, warehouse_id: Uuid) -> Result<bool, PersistError> {
+        let tx = self.tx_mut()?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM warehouses WHERE id = $1)")
+                .bind(warehouse_id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(map_sqlx)?;
+        Ok(exists)
+    }
+
+    async fn list_vendor_ids(&mut self, only: Option<&[Uuid]>) -> Result<Vec<Uuid>, PersistError> {
+        let tx = self.tx_mut()?;
+        match only {
+            None => sqlx::query_scalar("SELECT id FROM vendors ORDER BY id")
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(map_sqlx),
+            Some(ids) => sqlx::query_scalar(
+                "SELECT id FROM vendors WHERE id = ANY($1) ORDER BY id",
+            )
+            .bind(ids)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(map_sqlx),
+        }
+    }
 }
+
+/// Advisory lock key for the first headquarters hire.
+///
+/// The lock is transaction-scoped, so commit or rollback releases it.
+const STAFF_BOOTSTRAP_LOCK: i64 = 0x0065_636f_6d62_7374;

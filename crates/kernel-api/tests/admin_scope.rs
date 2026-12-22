@@ -2,7 +2,10 @@
 
 mod common;
 
-use common::{migrated_store, oneshot, session_cookie};
+use common::{
+    migrated_store, oneshot, oneshot_bootstrap, oneshot_bootstrap_ready, oneshot_bootstrap_with,
+    session_cookie,
+};
 use serde_json::json;
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -13,11 +16,10 @@ fn email() -> String {
 
 async fn headquarters(store: &storage_postgres::PgStore, permissions: &[&str]) -> String {
     let address = email();
-    let opened = oneshot(
+    let opened = oneshot_bootstrap(
         store,
         "POST",
         "/v1/vendors/placeholder/employees",
-        None,
         Some(
             &json!({
                 "email": address,
@@ -50,11 +52,10 @@ async fn login(store: &storage_postgres::PgStore, address: &str) -> String {
 async fn headquarters_creates_a_vendor_a_group_and_an_employee() {
     let (store, _schema) = migrated_store().await;
     let hq = email();
-    let opened = oneshot(
+    let opened = oneshot_bootstrap(
         &store,
         "POST",
         "/v1/vendors/placeholder/employees",
-        None,
         Some(
             &json!({
                 "email": hq,
@@ -153,6 +154,64 @@ async fn non_headquarters_cannot_create_a_vendor() {
         denied.status, 403,
         "a non-headquarters caller cannot create a vendor"
     );
+}
+
+#[tokio::test]
+async fn bootstrap_requires_matching_operator_token_and_closes_after_first_hire() {
+    let (store, _schema) = migrated_store().await;
+    let body = json!({
+        "email": email(),
+        "password": PASSWORD,
+        "scope": "hq",
+        "permissions": ["vendor.create"],
+    })
+    .to_string();
+
+    let missing = oneshot_bootstrap_ready(
+        &store,
+        "POST",
+        "/v1/vendors/placeholder/employees",
+        None,
+        Some(&body),
+    )
+    .await;
+    assert_eq!(missing.status, 401, "bootstrap without X-Ecom-Bootstrap");
+
+    let wrong = oneshot_bootstrap_with(
+        &store,
+        "POST",
+        "/v1/vendors/placeholder/employees",
+        Some(&body),
+        "wrong-bootstrap-token",
+    )
+    .await;
+    assert_eq!(wrong.status, 401, "bootstrap with a wrong token");
+
+    let opened = oneshot_bootstrap(
+        &store,
+        "POST",
+        "/v1/vendors/placeholder/employees",
+        Some(&body),
+    )
+    .await;
+    assert_eq!(opened.status, 201, "first headquarters hire");
+
+    let closed = oneshot_bootstrap(
+        &store,
+        "POST",
+        "/v1/vendors/placeholder/employees",
+        Some(
+            &json!({
+                "email": email(),
+                "password": PASSWORD,
+                "scope": "hq",
+                "permissions": ["vendor.create"],
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(closed.status, 401, "second headquarters hire stays closed");
 }
 
 fn json_id(body: &[u8]) -> String {

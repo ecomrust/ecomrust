@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{migrated_store, oneshot, session_cookie};
+use common::{migrated_store, oneshot, oneshot_bootstrap, session_cookie};
 use serde_json::{Value, json};
 use storage_postgres::sqlx;
 
@@ -14,11 +14,10 @@ fn email() -> String {
 
 async fn headquarters(store: &storage_postgres::PgStore, permissions: &[&str]) -> String {
     let address = email();
-    let opened = oneshot(
+    let opened = oneshot_bootstrap(
         store,
         "POST",
         "/v1/vendors/placeholder/employees",
-        None,
         Some(
             &json!({
                 "email": address,
@@ -177,11 +176,10 @@ async fn vendor_member_reads_own_vendor_and_denies_the_other() {
 async fn headquarters_with_vendor_read_sees_both_vendors() {
     let (store, _schema) = migrated_store().await;
     let hq = email();
-    let hired = oneshot(
+    let hired = oneshot_bootstrap(
         &store,
         "POST",
         "/v1/vendors/placeholder/employees",
-        None,
         Some(
             &json!({
                 "email": hq,

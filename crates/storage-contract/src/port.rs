@@ -12,6 +12,17 @@ use uuid::Uuid;
 
 use crate::error::PersistError;
 
+/// Headquarters, vendor, and warehouse bindings for one staff user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActorScope {
+    /// True when the user has a headquarters binding.
+    pub headquarters: bool,
+    /// Vendor ids bound to the user.
+    pub vendor_ids: Vec<Uuid>,
+    /// Warehouse ids bound to the user.
+    pub warehouse_ids: Vec<Uuid>,
+}
+
 /// Append-only audit event written in the same transaction as a mutation.
 ///
 /// Payload bytes must not contain secrets, cookies, Authorization headers, or
@@ -282,4 +293,36 @@ pub trait IdentityPort: Send {
         password_phc: &str,
         vendor_id: Uuid,
     ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Holds the first-headquarters bootstrap lock until this transaction ends.
+    fn lock_staff_bootstrap(&mut self) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Reports whether any headquarters binding exists.
+    fn headquarters_exists(&mut self) -> impl Future<Output = Result<bool, PersistError>> + Send;
+
+    /// Loads headquarters, vendor, and warehouse bindings for one user.
+    fn load_actor_scope(
+        &mut self,
+        user_id: Uuid,
+    ) -> impl Future<Output = Result<ActorScope, PersistError>> + Send;
+
+    /// Reports whether a vendor row exists.
+    fn vendor_exists(
+        &mut self,
+        vendor_id: Uuid,
+    ) -> impl Future<Output = Result<bool, PersistError>> + Send;
+
+    /// Reports whether a warehouse row exists.
+    fn warehouse_exists(
+        &mut self,
+        warehouse_id: Uuid,
+    ) -> impl Future<Output = Result<bool, PersistError>> + Send;
+
+    /// Lists vendor ids in id order.
+    ///
+    /// `only` restricts the result to those ids. `None` lists every vendor.
+    fn list_vendor_ids(
+        &mut self,
+        only: Option<&[Uuid]>,
+    ) -> impl Future<Output = Result<Vec<Uuid>, PersistError>> + Send;
 }

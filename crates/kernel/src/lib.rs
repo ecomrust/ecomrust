@@ -17,9 +17,11 @@ pub use identity::{IssuedSession, SessionSubject, load_session, login, logout};
 pub use metadata::{persist_metadata, record_boot_audit};
 pub use rbac::{
     Access, Permission, ResourceRef, ScopeBinding, StaffPlacement, authorize, authorize_and_audit,
-    bind_scope, clear_staff_roles, grant_role, grants_from_stored_keys, hire_staff, open_vendor,
-    open_vendor_group, open_warehouse, union_grants,
+    bind_scope, bootstrap_headquarters, clear_staff_roles, grant_role, grants_from_stored_keys,
+    hire_staff, list_vendor_ids, load_staff_scope, open_vendor, open_vendor_group, open_warehouse,
+    union_grants, vendor_record_exists, warehouse_record_exists,
 };
+pub use storage_contract::ActorScope;
 
 #[cfg(test)]
 mod tests {

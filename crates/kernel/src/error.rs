@@ -28,6 +28,10 @@ pub enum KernelError {
     /// The closed catalog or the caller's current scope refused the action.
     #[error("access denied")]
     Denied,
+
+    /// First headquarters hire is closed because a headquarters binding exists.
+    #[error("headquarters bootstrap is closed")]
+    BootstrapClosed,
 }
 
 impl KernelError {

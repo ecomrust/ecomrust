@@ -25,6 +25,7 @@ pub struct HealthStatus {
 pub struct AppState {
     store: PgStore,
     session_cookie_secure: bool,
+    bootstrap_token: Option<String>,
 }
 
 impl AppState {
@@ -32,11 +33,14 @@ impl AppState {
     ///
     /// The session cookie is not marked `Secure`. Call
     /// [`Self::with_secure_session_cookie`] when the process is served over TLS.
+    /// First-headquarters bootstrap stays closed until
+    /// [`Self::with_bootstrap_token`] installs a non-empty operator token.
     #[must_use]
     pub fn new(store: PgStore) -> Self {
         Self {
             store,
             session_cookie_secure: false,
+            bootstrap_token: None,
         }
     }
 
@@ -44,6 +48,15 @@ impl AppState {
     #[must_use]
     pub fn with_secure_session_cookie(mut self, secure: bool) -> Self {
         self.session_cookie_secure = secure;
+        self
+    }
+
+    /// Installs the operator token required for the first headquarters hire.
+    ///
+    /// An empty string is treated as missing and keeps bootstrap closed.
+    #[must_use]
+    pub fn with_bootstrap_token(mut self, token: Option<String>) -> Self {
+        self.bootstrap_token = token.filter(|value| !value.is_empty());
         self
     }
 
@@ -57,6 +70,12 @@ impl AppState {
     #[must_use]
     pub fn session_cookie_secure(&self) -> bool {
         self.session_cookie_secure
+    }
+
+    /// Operator bootstrap token, when configured.
+    #[must_use]
+    pub fn bootstrap_token(&self) -> Option<&str> {
+        self.bootstrap_token.as_deref()
     }
 }
 

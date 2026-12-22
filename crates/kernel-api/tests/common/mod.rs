@@ -170,6 +170,9 @@ pub struct Call {
     pub set_cookie: Option<String>,
 }
 
+/// Operator token used by headquarters bootstrap tests.
+pub const BOOTSTRAP_TOKEN: &str = "test-bootstrap-token";
+
 /// Sends one request. Rebuilds the router so each call owns its service.
 pub async fn oneshot(
     store: &PgStore,
@@ -178,10 +181,64 @@ pub async fn oneshot(
     cookie: Option<&str>,
     json_body: Option<&str>,
 ) -> Call {
-    let app = router(AppState::new(store.clone()));
+    oneshot_with_bootstrap(store, method, uri, cookie, json_body, None, false).await
+}
+
+/// Sends one request against an AppState that has the operator bootstrap token.
+///
+/// No `X-Ecom-Bootstrap` header is set. Use this to assert a missing header fails.
+pub async fn oneshot_bootstrap_ready(
+    store: &PgStore,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    json_body: Option<&str>,
+) -> Call {
+    oneshot_with_bootstrap(store, method, uri, cookie, json_body, None, true).await
+}
+
+/// Sends one bootstrap request with `X-Ecom-Bootstrap` set to [`BOOTSTRAP_TOKEN`].
+pub async fn oneshot_bootstrap(
+    store: &PgStore,
+    method: &str,
+    uri: &str,
+    json_body: Option<&str>,
+) -> Call {
+    oneshot_bootstrap_with(store, method, uri, json_body, BOOTSTRAP_TOKEN).await
+}
+
+/// Sends one bootstrap request with an explicit `X-Ecom-Bootstrap` value.
+pub async fn oneshot_bootstrap_with(
+    store: &PgStore,
+    method: &str,
+    uri: &str,
+    json_body: Option<&str>,
+    token: &str,
+) -> Call {
+    oneshot_with_bootstrap(store, method, uri, None, json_body, Some(token), true).await
+}
+
+async fn oneshot_with_bootstrap(
+    store: &PgStore,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    json_body: Option<&str>,
+    bootstrap: Option<&str>,
+    install_expected: bool,
+) -> Call {
+    let state = if install_expected {
+        AppState::new(store.clone()).with_bootstrap_token(Some(BOOTSTRAP_TOKEN.to_owned()))
+    } else {
+        AppState::new(store.clone())
+    };
+    let app = router(state);
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(raw) = cookie {
         builder = builder.header(COOKIE, raw);
+    }
+    if let Some(token) = bootstrap {
+        builder = builder.header("x-ecom-bootstrap", token);
     }
     if json_body.is_some() {
         builder = builder.header(CONTENT_TYPE, "application/json");

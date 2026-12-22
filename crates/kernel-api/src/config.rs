@@ -12,6 +12,7 @@ use observability::Redacted;
 pub struct Config {
     database_url: Redacted,
     session_cookie_secure: bool,
+    bootstrap_token: Option<String>,
 }
 
 impl Config {
@@ -20,7 +21,8 @@ impl Config {
     /// # Errors
     ///
     /// Returns an error when `DATABASE_URL` is unset or empty. Never invents a
-    /// default connection string or password.
+    /// default connection string or password. `ECOM_BOOTSTRAP_TOKEN` is optional;
+    /// a missing or empty value keeps first-headquarters bootstrap closed.
     pub fn from_env() -> Result<Self, ConfigError> {
         let raw = std::env::var("DATABASE_URL").map_err(|_| ConfigError::MissingDatabaseUrl)?;
         if raw.trim().is_empty() {
@@ -29,6 +31,7 @@ impl Config {
         Ok(Self {
             database_url: Redacted::new(raw),
             session_cookie_secure: tls_from_env(),
+            bootstrap_token: bootstrap_token_from_env(),
         })
     }
 
@@ -45,6 +48,7 @@ impl Config {
         Ok(Self {
             database_url: Redacted::new(raw),
             session_cookie_secure: false,
+            bootstrap_token: None,
         })
     }
 
@@ -61,6 +65,19 @@ impl Config {
     #[must_use]
     pub fn session_cookie_secure(&self) -> bool {
         self.session_cookie_secure
+    }
+
+    /// Operator token for the first headquarters hire, when configured.
+    #[must_use]
+    pub fn bootstrap_token(&self) -> Option<&str> {
+        self.bootstrap_token.as_deref()
+    }
+}
+
+fn bootstrap_token_from_env() -> Option<String> {
+    match std::env::var("ECOM_BOOTSTRAP_TOKEN") {
+        Ok(value) if !value.is_empty() => Some(value),
+        _ => None,
     }
 }
 

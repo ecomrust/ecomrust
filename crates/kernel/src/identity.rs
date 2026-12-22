@@ -683,6 +683,64 @@ pub(crate) mod memory {
                 .await?;
             self.bind_vendor(id, vendor_id).await
         }
+
+        async fn lock_staff_bootstrap(&mut self) -> Result<(), PersistError> {
+            Ok(())
+        }
+
+        async fn headquarters_exists(&mut self) -> Result<bool, PersistError> {
+            Ok(!self.state.hq.is_empty())
+        }
+
+        async fn load_actor_scope(
+            &mut self,
+            user_id: Uuid,
+        ) -> Result<storage_contract::ActorScope, PersistError> {
+            Ok(storage_contract::ActorScope {
+                headquarters: self.state.hq.contains(&user_id),
+                vendor_ids: self
+                    .state
+                    .vendor_bindings
+                    .iter()
+                    .filter(|(user, _)| *user == user_id)
+                    .map(|(_, vendor)| *vendor)
+                    .collect(),
+                warehouse_ids: self
+                    .state
+                    .warehouse_bindings
+                    .iter()
+                    .filter(|(user, _)| *user == user_id)
+                    .map(|(_, warehouse)| *warehouse)
+                    .collect(),
+            })
+        }
+
+        async fn vendor_exists(&mut self, vendor_id: Uuid) -> Result<bool, PersistError> {
+            Ok(self.state.vendors.iter().any(|(id, _, _)| *id == vendor_id))
+        }
+
+        async fn warehouse_exists(&mut self, warehouse_id: Uuid) -> Result<bool, PersistError> {
+            Ok(self
+                .state
+                .warehouses
+                .iter()
+                .any(|(id, _, _)| *id == warehouse_id))
+        }
+
+        async fn list_vendor_ids(
+            &mut self,
+            only: Option<&[Uuid]>,
+        ) -> Result<Vec<Uuid>, PersistError> {
+            let mut ids: Vec<Uuid> = self
+                .state
+                .vendors
+                .iter()
+                .map(|(id, _, _)| *id)
+                .filter(|id| only.is_none_or(|allowed| allowed.contains(id)))
+                .collect();
+            ids.sort();
+            Ok(ids)
+        }
     }
 
     impl MemTx {

@@ -18,6 +18,7 @@ pub use health::{AppState, HealthStatus, health};
 
 use axum::Router;
 use axum::routing::{delete, get, post};
+use http::HeaderName;
 use http::header::{AUTHORIZATION, COOKIE};
 use storage_postgres::PgStore;
 use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
@@ -54,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .layer(SetSensitiveRequestHeadersLayer::new(vec![
             AUTHORIZATION,
             COOKIE,
+            HeaderName::from_static("x-ecom-bootstrap"),
         ]))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -69,9 +71,11 @@ pub async fn build_app(config: &Config) -> Result<Router, anyhow::Error> {
     let store = PgStore::connect(config.database_url())
         .await
         .map_err(|e| anyhow::anyhow!("store connect failed: {e}"))?;
-    Ok(router(AppState::new(store).with_secure_session_cookie(
-        config.session_cookie_secure(),
-    )))
+    Ok(router(
+        AppState::new(store)
+            .with_secure_session_cookie(config.session_cookie_secure())
+            .with_bootstrap_token(config.bootstrap_token().map(str::to_owned)),
+    ))
 }
 
 /// Connects using an explicit URL (integration tests).
