@@ -143,7 +143,9 @@ pub fn authorize(
 
 #[cfg(test)]
 mod tests {
-    use super::{authorize, grants_from_stored_keys, union_grants, Access, Permission, ResourceRef};
+    use super::{
+        Access, Permission, ResourceRef, authorize, grants_from_stored_keys, union_grants,
+    };
     use crate::error::KernelError;
     use std::collections::BTreeSet;
     use storage_contract::UserStatus;
@@ -248,7 +250,14 @@ mod tests {
         let other = Uuid::now_v7();
         let mut caller = access(BTreeSet::from([Permission::VendorRead]));
         caller.vendor_ids.insert(allowed);
-        assert!(authorize(&caller, Permission::VendorRead, ResourceRef::Vendor(allowed)).is_ok());
+        assert!(
+            authorize(
+                &caller,
+                Permission::VendorRead,
+                ResourceRef::Vendor(allowed)
+            )
+            .is_ok()
+        );
         let err =
             authorize(&caller, Permission::VendorRead, ResourceRef::Vendor(other)).unwrap_err();
         assert!(matches!(err, KernelError::Denied));
