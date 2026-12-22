@@ -9,9 +9,11 @@
 pub mod audit;
 pub mod error;
 pub mod metadata;
+pub mod rbac;
 
 pub use error::KernelError;
 pub use metadata::{persist_metadata, record_boot_audit};
+pub use rbac::{authorize, grants_from_stored_keys, union_grants, Access, Permission, ResourceRef};
 
 #[cfg(test)]
 mod tests {

@@ -17,4 +17,8 @@ pub enum KernelError {
         #[source]
         source: PersistError,
     },
+
+    /// The closed catalog or the caller's current scope refused the action.
+    #[error("access denied")]
+    Denied,
 }
