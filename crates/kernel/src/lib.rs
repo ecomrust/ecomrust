@@ -13,7 +13,7 @@ pub mod metadata;
 pub mod rbac;
 
 pub use error::KernelError;
-pub use identity::{IssuedSession, login, logout};
+pub use identity::{IssuedSession, SessionSubject, load_session, login, logout};
 pub use metadata::{persist_metadata, record_boot_audit};
 pub use rbac::{
     Access, Permission, ResourceRef, ScopeBinding, authorize, authorize_and_audit, bind_scope,

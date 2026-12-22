@@ -24,11 +24,13 @@ tracing-subscriber.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+cookie.workspace = true
+kernel.workspace = true
 
 [dev-dependencies]
-# Integration tests exercise persist + StoragePort fakes (D-06 / D-07).
-kernel.workspace = true
 storage-contract.workspace = true
+auth-email.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

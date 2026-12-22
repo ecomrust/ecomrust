@@ -29,3 +29,22 @@ pub enum KernelError {
     #[error("access denied")]
     Denied,
 }
+
+impl KernelError {
+    /// Reports a missing row, including a session token that is not live.
+    #[must_use]
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::Persist {
+                source: PersistError::NotFound
+            }
+        )
+    }
+
+    /// Reports a password check that did not create a session.
+    #[must_use]
+    pub fn is_invalid_credentials(&self) -> bool {
+        matches!(self, Self::InvalidCredentials)
+    }
+}

@@ -55,6 +55,18 @@ impl std::fmt::Debug for IssuedSession {
     }
 }
 
+/// Staff member behind a live session.
+///
+/// Permission keys stay on the access check. This view is the account id and
+/// email only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSubject {
+    /// Account the session belongs to.
+    pub user_id: Uuid,
+    /// Address stored for that account.
+    pub email: String,
+}
+
 /// Verifies email and password, then stores a session and `auth.login_ok`.
 ///
 /// Unknown email, a wrong password, and a disabled account all return
@@ -90,6 +102,49 @@ where
         return Err(record_login_failure(tx, &subject).await);
     }
     Err(record_login_failure(tx, "anonymous").await)
+}
+
+/// Loads the active staff account for a live session token.
+///
+/// The subject is the account id and email. It does not include permission
+/// keys or the password verifier. A missing, expired, revoked, empty, or
+/// disabled session is not found.
+///
+/// # Errors
+///
+/// Returns [`KernelError::Persist`] with [`PersistError::NotFound`] when no
+/// live session matches. Other persist failures come from the storage port.
+#[instrument(skip(store, raw_token))]
+pub async fn load_session<S>(store: &S, raw_token: &[u8]) -> Result<SessionSubject, KernelError>
+where
+    S: StoragePort,
+    S::Tx: IdentityPort,
+{
+    let digest = token_digest(raw_token)?;
+    let mut tx = store.begin().await?;
+    let Some(user_id) = IdentityPort::load_session_by_token_hash(&mut tx, &digest).await? else {
+        tx.rollback().await?;
+        return Err(KernelError::Persist {
+            source: PersistError::NotFound,
+        });
+    };
+    let Some(user) = IdentityPort::find_user_by_id(&mut tx, user_id).await? else {
+        tx.rollback().await?;
+        return Err(KernelError::Persist {
+            source: PersistError::NotFound,
+        });
+    };
+    if user.status != UserStatus::Active {
+        tx.rollback().await?;
+        return Err(KernelError::Persist {
+            source: PersistError::NotFound,
+        });
+    }
+    tx.rollback().await?;
+    Ok(SessionSubject {
+        user_id: user.id,
+        email: user.email,
+    })
 }
 
 /// Revokes the live session for `raw_token` and writes `auth.logout`.
@@ -655,7 +710,7 @@ pub(crate) mod memory {
 #[cfg(test)]
 mod tests {
     use super::memory::{MemStore, MemUser};
-    use super::{DUMMY_PASSWORD, login, logout};
+    use super::{DUMMY_PASSWORD, load_session, login, logout};
     use crate::error::KernelError;
     use auth_email::hash_password;
     use std::sync::LazyLock;
@@ -838,5 +893,22 @@ mod tests {
                 .iter()
                 .all(|audit| audit.action != "auth.logout")
         );
+    }
+
+    #[tokio::test]
+    async fn load_session_returns_id_and_email_until_logout() {
+        let store = MemStore::new();
+        let user = staff(UserStatus::Active);
+        store.seed_user(user);
+        let issued = login(&store, "ada@example.com", "correct-horse")
+            .await
+            .expect("login");
+        let subject = load_session(&store, issued.as_bytes())
+            .await
+            .expect("live session");
+        assert_eq!(subject.email, "ada@example.com");
+        logout(&store, issued.as_bytes()).await.expect("logout");
+        let err = load_session(&store, issued.as_bytes()).await.unwrap_err();
+        assert!(err.is_not_found());
     }
 }

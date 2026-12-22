@@ -11,6 +11,7 @@ use observability::Redacted;
 #[derive(Clone, Debug)]
 pub struct Config {
     database_url: Redacted,
+    session_cookie_secure: bool,
 }
 
 impl Config {
@@ -27,6 +28,7 @@ impl Config {
         }
         Ok(Self {
             database_url: Redacted::new(raw),
+            session_cookie_secure: tls_from_env(),
         })
     }
 
@@ -42,6 +44,7 @@ impl Config {
         }
         Ok(Self {
             database_url: Redacted::new(raw),
+            session_cookie_secure: false,
         })
     }
 
@@ -49,6 +52,25 @@ impl Config {
     #[must_use]
     pub fn database_url(&self) -> &str {
         self.database_url.expose()
+    }
+
+    /// Whether the session cookie should carry `Secure`.
+    ///
+    /// True only when the process says it is served over TLS. Plain HTTP,
+    /// including the integration tests, keeps this false.
+    #[must_use]
+    pub fn session_cookie_secure(&self) -> bool {
+        self.session_cookie_secure
+    }
+}
+
+fn tls_from_env() -> bool {
+    match std::env::var("ECOM_TLS") {
+        Ok(value) => {
+            let value = value.trim();
+            value == "1" || value.eq_ignore_ascii_case("true")
+        }
+        Err(_) => false,
     }
 }
 

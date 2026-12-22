@@ -20,23 +20,43 @@ pub struct HealthStatus {
     pub version: &'static str,
 }
 
-/// Shared application state for Phase 1 routes.
+/// Shared application state for HTTP routes.
 #[derive(Clone)]
 pub struct AppState {
     store: PgStore,
+    session_cookie_secure: bool,
 }
 
 impl AppState {
     /// Wraps a connected [`PgStore`] for the router.
+    ///
+    /// The session cookie is not marked `Secure`. Call
+    /// [`Self::with_secure_session_cookie`] when the process is served over TLS.
     #[must_use]
     pub fn new(store: PgStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            session_cookie_secure: false,
+        }
     }
 
-    /// Shared store handle (tests / future routes).
+    /// Sets whether `Set-Cookie` for the staff session includes `Secure`.
+    #[must_use]
+    pub fn with_secure_session_cookie(mut self, secure: bool) -> Self {
+        self.session_cookie_secure = secure;
+        self
+    }
+
+    /// Shared store handle.
     #[must_use]
     pub fn store(&self) -> &PgStore {
         &self.store
+    }
+
+    /// Whether the staff session cookie should include `Secure`.
+    #[must_use]
+    pub fn session_cookie_secure(&self) -> bool {
+        self.session_cookie_secure
     }
 }
 
