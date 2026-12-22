@@ -12,6 +12,7 @@ mod admin;
 mod catalog;
 mod config;
 mod health;
+mod openapi;
 mod orders;
 mod plugins;
 mod session;
@@ -89,6 +90,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/audit", get(orders::list_audit_route))
         .route("/v1/plugins/inspect", post(plugins::inspect_plugin_route))
         .route("/v1/plugins/install", post(plugins::install_plugin_route))
+        .merge(openapi::router())
         .layer(SetSensitiveRequestHeadersLayer::new(vec![
             AUTHORIZATION,
             COOKIE,

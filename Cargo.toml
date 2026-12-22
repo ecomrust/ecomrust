@@ -8,6 +8,7 @@ members = [
     "crates/observability",
     "crates/auth-email",
     "crates/plugin-host",
+    "crates/ecomrust-cli",
 ]
 
 [workspace.package]
@@ -72,6 +73,7 @@ argon2 = { version = "=0.6.0", features = ["alloc", "password-hash", "getrandom"
 password-hash = { version = "=0.6.1" }
 sha2 = { version = "=0.11.3" }
 getrandom = { version = "=0.4.4" }
+clap = { version = "=4.6.10", features = ["derive", "env"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
