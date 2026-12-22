@@ -8,8 +8,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use storage_contract::{
-    CatalogInventoryPort, ProductRow, ProductVariantRow, StoragePort, StorageTx,
+    CatalogInventoryPort, ProductMediaRow, ProductRow, ProductVariantRow, StoragePort, StorageTx,
 };
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::health::AppState;
@@ -21,6 +22,28 @@ pub(crate) struct PublicVariantView {
     size: String,
     color: String,
     price_minor: i64,
+}
+
+/// Public media JSON. Staff fields `storage_key` and `checksum` are omitted.
+#[derive(Debug, Serialize)]
+pub(crate) struct PublicMediaView {
+    id: Uuid,
+    product_id: Uuid,
+    content_type: String,
+    byte_size: i64,
+    created_at: String,
+}
+
+impl From<ProductMediaRow> for PublicMediaView {
+    fn from(row: ProductMediaRow) -> Self {
+        Self {
+            id: row.id,
+            product_id: row.product_id,
+            content_type: row.content_type,
+            byte_size: row.byte_size,
+            created_at: row.created_at.format(&Rfc3339).unwrap_or_default(),
+        }
+    }
 }
 
 /// Public product JSON. Staff fields `sku` and `active` are omitted.
@@ -169,4 +192,41 @@ pub(crate) async fn get_public_product_route(
         }),
     )
         .into_response()
+}
+
+/// `GET /v1/store/products/{id}/media` — public media list for one active product.
+///
+/// A missing or inactive product returns the same empty `404` as the public product read.
+/// Rows stay in the catalog order: `created_at`, then `id`.
+pub(crate) async fn list_public_media_route(
+    State(state): State<AppState>,
+    Path(product_id): Path<Uuid>,
+) -> Response {
+    let mut tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    match tx.find_product(product_id).await {
+        Ok(Some(row)) if row.active => {}
+        Ok(_) => {
+            let _ = tx.commit().await;
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to load public media product");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+    let rows = match tx.list_product_media(product_id).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to list public media");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let _ = tx.commit().await;
+    let views: Vec<PublicMediaView> = rows.into_iter().map(PublicMediaView::from).collect();
+    (StatusCode::OK, Json(views)).into_response()
 }

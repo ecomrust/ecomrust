@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{migrated_store, oneshot, oneshot_bootstrap, session_cookie};
+use common::{migrated_store, oneshot, oneshot_bootstrap, oneshot_raw, session_cookie};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -743,4 +743,312 @@ async fn staff_get_still_returns_inactive() {
     let product: Value = serde_json::from_slice(&shown.body).expect("staff product");
     assert_eq!(product["sku"], "SKU-FAKE-STAFF-INACTIVE");
     assert_eq!(product["active"], false);
+}
+
+/// Temp directory for one public media test. Obviously fake, unique per test.
+fn media_dir_for_test() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("ecomrust-public-media-{}", Uuid::now_v7().simple()))
+}
+
+/// Obviously fake media bytes. Never a real asset.
+const FAKE_MEDIA: &[u8] = b"\x89PNG-fake-public-media";
+
+async fn attach_fake_media(
+    store: &storage_postgres::PgStore,
+    dir: &std::path::Path,
+    cookie: &str,
+    product_id: Uuid,
+    bytes: &[u8],
+) -> Value {
+    let attached = oneshot_raw(
+        store,
+        Some(dir),
+        "POST",
+        &format!("/v1/products/{product_id}/media"),
+        Some(cookie),
+        Some("image/png"),
+        bytes.to_vec(),
+    )
+    .await;
+    assert_eq!(attached.status, 201, "staff attach must succeed");
+    serde_json::from_slice(&attached.body).expect("attach json")
+}
+
+fn assert_public_media_fields(item: &Value) {
+    let object = item.as_object().expect("public media object");
+    for key in [
+        "id",
+        "product_id",
+        "content_type",
+        "byte_size",
+        "created_at",
+    ] {
+        assert!(object.contains_key(key), "public media has {key}");
+    }
+    assert!(
+        !object.contains_key("storage_key"),
+        "public media omits storage_key"
+    );
+    assert!(
+        !object.contains_key("checksum"),
+        "public media omits checksum"
+    );
+}
+
+#[tokio::test]
+async fn list_public_media() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.write"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Public Media Stall").await;
+    let product_id = Uuid::now_v7();
+    insert_product(
+        &store,
+        product_id,
+        vendor,
+        "SKU-FAKE-PUBLIC-MEDIA",
+        "Fake Public Media Shirt",
+        true,
+    )
+    .await;
+    let dir = media_dir_for_test();
+    let first = attach_fake_media(&store, &dir, &cookie, product_id, FAKE_MEDIA).await;
+    let second = attach_fake_media(
+        &store,
+        &dir,
+        &cookie,
+        product_id,
+        b"\x89PNG-fake-public-media-two",
+    )
+    .await;
+
+    let listed = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/store/products/{product_id}/media"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(listed.status, 200);
+    let rows: Value = serde_json::from_slice(&listed.body).expect("public media json");
+    let items = rows.as_array().expect("public media array");
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert_public_media_fields(item);
+        assert_eq!(item["product_id"], product_id.to_string());
+        assert_eq!(item["content_type"], "image/png");
+    }
+    let ids: Vec<&str> = items
+        .iter()
+        .map(|item| item["id"].as_str().expect("media id"))
+        .collect();
+    assert!(ids.contains(&first["id"].as_str().expect("first id")));
+    assert!(ids.contains(&second["id"].as_str().expect("second id")));
+    for pair in items.windows(2) {
+        let left_at = pair[0]["created_at"].as_str().expect("left created_at");
+        let right_at = pair[1]["created_at"].as_str().expect("right created_at");
+        let left_id = pair[0]["id"].as_str().expect("left id");
+        let right_id = pair[1]["id"].as_str().expect("right id");
+        assert!(
+            left_at < right_at || (left_at == right_at && left_id <= right_id),
+            "public media orders by created_at then id"
+        );
+    }
+}
+
+#[tokio::test]
+async fn list_public_media_equal_created_at() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Equal Media Stall").await;
+    let product_id = Uuid::parse_str("00000000-0000-7000-8000-000000000091").expect("product id");
+    insert_product(
+        &store,
+        product_id,
+        vendor,
+        "SKU-FAKE-EQUAL-MEDIA",
+        "Fake Equal Media",
+        true,
+    )
+    .await;
+
+    let created_at = {
+        let now = time::OffsetDateTime::now_utc();
+        now.replace_nanosecond(now.microsecond() * 1_000)
+            .expect("truncate timestamp")
+    };
+    let smaller = Uuid::parse_str("00000000-0000-7000-8000-000000000092").expect("smaller id");
+    let larger = Uuid::parse_str("00000000-0000-7000-8000-000000000093").expect("larger id");
+    let mut tx = storage_contract::StoragePort::begin(&store)
+        .await
+        .expect("begin");
+    // Insert the later id first so list order cannot follow insert order.
+    for (id, key) in [
+        (larger, "media/fake-equal-later"),
+        (smaller, "media/fake-equal-earlier"),
+    ] {
+        <storage_postgres::PgTx as storage_contract::CatalogInventoryPort>::insert_product_media(
+            &mut tx,
+            &storage_contract::ProductMediaRow {
+                id,
+                product_id,
+                content_type: "image/png".to_owned(),
+                byte_size: 4,
+                checksum: "a".repeat(64),
+                storage_key: key.to_owned(),
+                idempotency_key: None,
+                created_at,
+            },
+        )
+        .await
+        .expect("insert media");
+    }
+    storage_contract::StorageTx::commit(tx)
+        .await
+        .expect("commit media");
+
+    let listed = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/store/products/{product_id}/media"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(listed.status, 200);
+    let rows: Value = serde_json::from_slice(&listed.body).expect("public media json");
+    let items = rows.as_array().expect("public media array");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], smaller.to_string());
+    assert_eq!(items[1]["id"], larger.to_string());
+    assert_eq!(items[0]["created_at"], items[1]["created_at"]);
+}
+
+#[tokio::test]
+async fn list_public_media_empty() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Empty Media Stall").await;
+    let product_id = Uuid::now_v7();
+    insert_product(
+        &store,
+        product_id,
+        vendor,
+        "SKU-FAKE-EMPTY-MEDIA",
+        "Fake Empty Media",
+        true,
+    )
+    .await;
+
+    let listed = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/store/products/{product_id}/media"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(listed.status, 200);
+    let rows: Value = serde_json::from_slice(&listed.body).expect("public media json");
+    assert_eq!(rows.as_array().expect("public media array").len(), 0);
+}
+
+#[tokio::test]
+async fn list_public_media_hidden_product() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Hidden Media Stall").await;
+    let inactive_id = Uuid::parse_str("00000000-0000-7000-8000-000000000094").expect("inactive id");
+    insert_product(
+        &store,
+        inactive_id,
+        vendor,
+        "SKU-FAKE-HIDDEN-MEDIA",
+        "Fake Hidden Media",
+        false,
+    )
+    .await;
+    let missing_id = Uuid::parse_str("00000000-0000-7000-8000-000000000095").expect("missing id");
+
+    let hidden = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/store/products/{inactive_id}/media"),
+        None,
+        None,
+    )
+    .await;
+    let missing = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/store/products/{missing_id}/media"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(hidden.status, 404);
+    assert_eq!(missing.status, 404);
+    assert!(
+        hidden.body.is_empty(),
+        "inactive media list body stays empty"
+    );
+    assert!(
+        missing.body.is_empty(),
+        "missing media list body stays empty"
+    );
+    assert_eq!(hidden.body, missing.body);
+}
+
+#[tokio::test]
+async fn staff_media_list_unchanged() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.read", "catalog.write"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Staff Media Stall").await;
+    let product_id = Uuid::now_v7();
+    insert_product(
+        &store,
+        product_id,
+        vendor,
+        "SKU-FAKE-STAFF-MEDIA",
+        "Fake Staff Media",
+        true,
+    )
+    .await;
+    let dir = media_dir_for_test();
+    attach_fake_media(&store, &dir, &cookie, product_id, FAKE_MEDIA).await;
+
+    let anonymous = oneshot_raw(
+        &store,
+        Some(&dir),
+        "GET",
+        &format!("/v1/products/{product_id}/media"),
+        None,
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(anonymous.status, 401);
+
+    let staff = oneshot_raw(
+        &store,
+        Some(&dir),
+        "GET",
+        &format!("/v1/products/{product_id}/media"),
+        Some(&cookie),
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(staff.status, 200);
+    let rows: Value = serde_json::from_slice(&staff.body).expect("staff media json");
+    let items = rows.as_array().expect("staff media array");
+    assert_eq!(items.len(), 1);
+    assert!(
+        items[0].get("storage_key").is_some(),
+        "staff list keeps storage_key"
+    );
+    assert!(
+        items[0].get("checksum").is_some(),
+        "staff list keeps checksum"
+    );
 }
