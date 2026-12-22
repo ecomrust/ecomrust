@@ -24,6 +24,7 @@ mod orders;
 mod plugins;
 mod promotions;
 mod session;
+mod webhooks;
 
 pub use config::{Config, ConfigError};
 pub use health::{AppState, HealthStatus, health};
@@ -160,6 +161,14 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/orders/{id}/cancel", post(orders::cancel_order_route))
         .route("/v1/outbox", get(orders::list_outbox_route))
         .route("/v1/audit", get(orders::list_audit_route))
+        .route(
+            "/v1/webhooks",
+            post(webhooks::create_webhook_route).get(webhooks::list_webhooks_route),
+        )
+        .route(
+            "/v1/webhooks/{id}/disable",
+            post(webhooks::disable_webhook_route),
+        )
         .route("/v1/plugins/seams", get(plugins::list_plugin_seams_route))
         .route("/v1/plugins/inspect", post(plugins::inspect_plugin_route))
         .route("/v1/plugins/install", post(plugins::install_plugin_route))

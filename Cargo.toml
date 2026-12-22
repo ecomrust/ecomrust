@@ -75,6 +75,8 @@ zeroize = { version = "=1.9.2" }
 argon2 = { version = "=0.6.0", features = ["alloc", "password-hash", "getrandom"] }
 password-hash = { version = "=0.6.1" }
 sha2 = { version = "=0.11.3" }
+hmac = { version = "=0.13.0" }
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
 getrandom = { version = "=0.4.4" }
 clap = { version = "=4.6.10", features = ["derive", "env"] }
 wasmtime = { version = "=52.0.0", default-features = false, features = ["cranelift", "runtime", "std"] }

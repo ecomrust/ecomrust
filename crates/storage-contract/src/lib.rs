@@ -16,6 +16,7 @@ pub use port::{
     OrderTransition, OutboxEventRow, PluginPort, ProductMediaRow, ProductRow, ProductVariantRow,
     PromotionRow, PromotionShippingPort, ReserveOutcome, ShippingQuoteRow, ShippingRateRow,
     StaffUser, StockReservationRow, StoragePort, StorageTx, UserStatus, WarehouseRow,
+    WebhookDeliveryRow, WebhookEndpointRow,
 };
 
 use tracing as _;

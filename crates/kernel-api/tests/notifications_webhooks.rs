@@ -2,11 +2,25 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+
 use common::{migrated_store, oneshot, oneshot_bootstrap, session_cookie};
+use hmac::{Hmac, KeyInit, Mac};
 use kernel_api::dispatch_outbox;
 use serde_json::{Value, json};
+use sha2::Sha256;
 use storage_contract::{OrderOutboxPort, StoragePort, StorageTx};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
+
+type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Clone, Debug)]
+struct Captured {
+    timestamp: String,
+    signature: String,
+    body: String,
+}
 
 const PASSWORD: &str = "correct-horse-battery-staple";
 
@@ -51,6 +65,8 @@ async fn stocked_cookie(store: &storage_postgres::PgStore) -> (String, Uuid, Uui
             "order.read",
             "order.write",
             "audit.read",
+            "vendor.create",
+            "vendor_employee.create",
         ],
     )
     .await;
@@ -173,4 +189,155 @@ async fn dispatch_publishes_created_order_and_records_the_log_notifier() {
 
     let second = dispatch_outbox(&store).await.expect("second dispatch");
     assert_eq!(second.notified, 0);
+}
+
+async fn start_fake(status: u16) -> (String, Arc<Mutex<Vec<Captured>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake");
+    let addr = listener.local_addr().expect("addr");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_task = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0_u8; 16 * 1024];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+            let mut timestamp = String::new();
+            let mut signature = String::new();
+            for line in head.lines() {
+                let lower = line.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("x-ecom-timestamp:") {
+                    timestamp = value.trim().to_owned();
+                }
+                if let Some(value) = lower.strip_prefix("x-ecom-signature:") {
+                    signature = value.trim().to_owned();
+                }
+            }
+            seen_task.lock().expect("lock").push(Captured {
+                timestamp,
+                signature,
+                body: body.to_owned(),
+            });
+            let response =
+                format!("HTTP/1.1 {status} OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+    (format!("http://{addr}/hook"), seen)
+}
+
+fn signature_matches(secret: &str, captured: &Captured) -> bool {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(captured.timestamp.as_bytes());
+    mac.update(b".");
+    mac.update(captured.body.as_bytes());
+    let expected = format!("sha256={}", hex_lower(&mac.finalize().into_bytes()));
+    captured.signature == expected
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[tokio::test]
+async fn headquarters_webhook_receives_a_signed_lifecycle_event() {
+    let (store, _schema) = migrated_store().await;
+    let (cookie, vendor_id, warehouse_id, product_id) = stocked_cookie(&store).await;
+    let (url, seen) = start_fake(200).await;
+
+    let created = oneshot(
+        &store,
+        "POST",
+        "/v1/webhooks",
+        Some(&cookie),
+        Some(&json!({ "url": url }).to_string()),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let endpoint: Value = serde_json::from_slice(&created.body).expect("endpoint");
+    let secret = endpoint["secret"].as_str().expect("secret once").to_owned();
+    assert!(!secret.is_empty());
+
+    let listed = oneshot(&store, "GET", "/v1/webhooks", Some(&cookie), None).await;
+    assert_eq!(listed.status, 200);
+    let list: Value = serde_json::from_slice(&listed.body).expect("list");
+    let endpoints = list["endpoints"].as_array().expect("endpoints");
+    assert_eq!(endpoints.len(), 1);
+    assert!(endpoints[0].get("secret").is_none());
+
+    let vendor = oneshot(
+        &store,
+        "POST",
+        "/v1/vendors",
+        Some(&cookie),
+        Some(&json!({ "name": "Webhook Vendor" }).to_string()),
+    )
+    .await;
+    assert_eq!(vendor.status, 201);
+    let vendor_body: Value = serde_json::from_slice(&vendor.body).expect("vendor");
+    let other_vendor = vendor_body["id"].as_str().expect("vendor id");
+    let staff_email = format!("vendor-note-{}@example.test", Uuid::now_v7().simple());
+    assert_eq!(
+        oneshot(
+            &store,
+            "POST",
+            &format!("/v1/vendors/{other_vendor}/employees"),
+            Some(&cookie),
+            Some(
+                &json!({
+                    "email": staff_email,
+                    "password": PASSWORD,
+                    "scope": "vendor",
+                    "permissions": ["order.read", "order.write"],
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .status,
+        201
+    );
+    let login = oneshot(
+        &store,
+        "POST",
+        "/v1/session",
+        None,
+        Some(&json!({"email": staff_email, "password": PASSWORD}).to_string()),
+    )
+    .await;
+    let vendor_cookie = session_cookie(login.set_cookie.as_deref().expect("cookie"));
+    let denied = oneshot(
+        &store,
+        "POST",
+        "/v1/webhooks",
+        Some(&vendor_cookie),
+        Some(&json!({ "url": url }).to_string()),
+    )
+    .await;
+    assert_eq!(denied.status, 403);
+
+    let order_id = create_order(&store, &cookie, vendor_id, warehouse_id, product_id).await;
+    dispatch_outbox(&store).await.expect("dispatch");
+
+    let captured = seen.lock().expect("lock").clone();
+    assert_eq!(captured.len(), 1);
+    assert!(signature_matches(&secret, &captured[0]));
+    let body: Value = serde_json::from_str(&captured[0].body).expect("body");
+    assert_eq!(body["topic"], "order.created");
+    assert_eq!(body["payload"]["order_id"], order_id.to_string());
+
+    let mut tx = store.begin().await.expect("begin");
+    let deliveries = tx.list_webhook_deliveries().await.expect("deliveries");
+    tx.commit().await.expect("commit");
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].attempt, 1);
+    assert_eq!(deliveries[0].status, "delivered");
+
+    dispatch_outbox(&store).await.expect("second");
+    assert_eq!(seen.lock().expect("lock").len(), 1);
 }

@@ -3,7 +3,7 @@
 use sqlx::Row;
 use storage_contract::{
     AuditRecordRow, DraftOrderUpdate, OrderLineRow, OrderOutboxPort, OrderReturnRow, OrderRow,
-    OrderTransition, OutboxEventRow, PersistError,
+    OrderTransition, OutboxEventRow, PersistError, WebhookDeliveryRow, WebhookEndpointRow,
 };
 use uuid::Uuid;
 
@@ -565,6 +565,121 @@ impl OrderOutboxPort for PgTx {
         .await
         .map_err(crate::error_map::map_sqlx)?;
         Ok(())
+    }
+
+    async fn insert_webhook_endpoint(
+        &mut self,
+        endpoint: &WebhookEndpointRow,
+    ) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "INSERT INTO webhook_endpoints (id, url, secret, disabled) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(endpoint.id)
+        .bind(&endpoint.url)
+        .bind(&endpoint.secret)
+        .bind(endpoint.disabled)
+        .execute(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(())
+    }
+
+    async fn list_webhook_endpoints(&mut self) -> Result<Vec<WebhookEndpointRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let rows = sqlx::query(
+            "SELECT id, url, secret, disabled FROM webhook_endpoints ORDER BY created_at ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| WebhookEndpointRow {
+                id: row.get("id"),
+                url: row.get("url"),
+                secret: row.get("secret"),
+                disabled: row.get("disabled"),
+            })
+            .collect())
+    }
+
+    async fn disable_webhook_endpoint(&mut self, endpoint_id: Uuid) -> Result<bool, PersistError> {
+        let tx = self.tx_mut()?;
+        let result = sqlx::query("UPDATE webhook_endpoints SET disabled = TRUE WHERE id = $1")
+            .bind(endpoint_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(crate::error_map::map_sqlx)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn insert_webhook_delivery(
+        &mut self,
+        delivery: &WebhookDeliveryRow,
+    ) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "INSERT INTO webhook_deliveries \
+             (id, endpoint_id, event_id, attempt, status, last_http_status, next_retry_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT (endpoint_id, event_id) DO NOTHING",
+        )
+        .bind(delivery.id)
+        .bind(delivery.endpoint_id)
+        .bind(delivery.event_id)
+        .bind(delivery.attempt)
+        .bind(&delivery.status)
+        .bind(delivery.last_http_status)
+        .bind(delivery.next_retry_at)
+        .execute(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(())
+    }
+
+    async fn update_webhook_delivery(
+        &mut self,
+        delivery: &WebhookDeliveryRow,
+    ) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "UPDATE webhook_deliveries \
+             SET attempt = $2, status = $3, last_http_status = $4, next_retry_at = $5 \
+             WHERE id = $1",
+        )
+        .bind(delivery.id)
+        .bind(delivery.attempt)
+        .bind(&delivery.status)
+        .bind(delivery.last_http_status)
+        .bind(delivery.next_retry_at)
+        .execute(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(())
+    }
+
+    async fn list_webhook_deliveries(&mut self) -> Result<Vec<WebhookDeliveryRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let rows = sqlx::query(
+            "SELECT id, endpoint_id, event_id, attempt, status, last_http_status, next_retry_at \
+             FROM webhook_deliveries ORDER BY created_at ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| WebhookDeliveryRow {
+                id: row.get("id"),
+                endpoint_id: row.get("endpoint_id"),
+                event_id: row.get("event_id"),
+                attempt: row.get("attempt"),
+                status: row.get("status"),
+                last_http_status: row.get("last_http_status"),
+                next_retry_at: row.get("next_retry_at"),
+            })
+            .collect())
     }
 
     async fn list_audit_records(

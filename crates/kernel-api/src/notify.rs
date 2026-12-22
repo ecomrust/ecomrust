@@ -1,8 +1,18 @@
-//! Outbox dispatcher and the default log notifier.
+//! Outbox dispatcher, log notifier, and signed webhook delivery.
 
-use storage_contract::{OrderOutboxPort, PersistError, StoragePort, StorageTx};
+use std::time::Duration;
+
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
+use storage_contract::{
+    OrderOutboxPort, OutboxEventRow, PersistError, StoragePort, StorageTx, WebhookDeliveryRow,
+    WebhookEndpointRow,
+};
 use storage_postgres::PgStore;
 use tracing::info;
+use uuid::Uuid;
+
+type HmacSha256 = Hmac<Sha256>;
 
 /// Result of one dispatch pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,15 +23,21 @@ pub struct DispatchReport {
     pub notifier: &'static str,
 }
 
-/// Claims unpublished lifecycle events, records the log notifier, and publishes them.
+/// Claims unpublished lifecycle events, records the log notifier, delivers webhooks, and publishes them.
 ///
 /// # Errors
 ///
-/// Returns the persistence error when a claim, publish, or commit fails.
+/// Returns the persistence error when a claim, delivery record, publish, or commit fails.
 pub async fn dispatch_outbox(store: &PgStore) -> Result<DispatchReport, PersistError> {
     let mut claim_tx = store.begin().await?;
     let claimed = claim_tx.claim_lifecycle_outbox(32).await?;
+    let endpoints = claim_tx.list_webhook_endpoints().await?;
     claim_tx.commit().await?;
+
+    let active: Vec<WebhookEndpointRow> = endpoints
+        .into_iter()
+        .filter(|endpoint| !endpoint.disabled)
+        .collect();
 
     for event in &claimed {
         let order_id = event
@@ -35,6 +51,9 @@ pub async fn dispatch_outbox(store: &PgStore) -> Result<DispatchReport, PersistE
             order_id,
             "notification intent"
         );
+        for endpoint in &active {
+            deliver_one(store, endpoint, event).await?;
+        }
     }
 
     if !claimed.is_empty() {
@@ -49,4 +68,92 @@ pub async fn dispatch_outbox(store: &PgStore) -> Result<DispatchReport, PersistE
         notified: claimed.len(),
         notifier: "log",
     })
+}
+
+async fn deliver_one(
+    store: &PgStore,
+    endpoint: &WebhookEndpointRow,
+    event: &OutboxEventRow,
+) -> Result<(), PersistError> {
+    let mut delivery = WebhookDeliveryRow {
+        id: Uuid::now_v7(),
+        endpoint_id: endpoint.id,
+        event_id: event.id,
+        attempt: 0,
+        status: "pending".to_owned(),
+        last_http_status: None,
+        next_retry_at: None,
+    };
+    let mut insert_tx = store.begin().await?;
+    insert_tx.insert_webhook_delivery(&delivery).await?;
+    let existing = insert_tx
+        .list_webhook_deliveries()
+        .await?
+        .into_iter()
+        .find(|row| row.endpoint_id == endpoint.id && row.event_id == event.id);
+    insert_tx.commit().await?;
+    if let Some(row) = existing {
+        if row.status == "delivered" {
+            return Ok(());
+        }
+        delivery = row;
+    }
+
+    let body = serde_json::json!({
+        "id": event.id,
+        "topic": event.topic,
+        "payload": event.payload,
+    })
+    .to_string();
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp().to_string();
+    let signature = sign(&endpoint.secret, &timestamp, &body);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(PersistError::other)?;
+    let response = client
+        .post(&endpoint.url)
+        .header("content-type", "application/json")
+        .header("x-ecom-timestamp", &timestamp)
+        .header("x-ecom-signature", signature)
+        .body(body)
+        .send()
+        .await;
+
+    delivery.attempt += 1;
+    match response {
+        Ok(response) if response.status().is_success() => {
+            delivery.status = "delivered".to_owned();
+            delivery.last_http_status = Some(i32::from(response.status().as_u16()));
+            delivery.next_retry_at = None;
+        }
+        Ok(response) => {
+            delivery.status = "pending".to_owned();
+            delivery.last_http_status = Some(i32::from(response.status().as_u16()));
+            delivery.next_retry_at =
+                Some(time::OffsetDateTime::now_utc() + time::Duration::seconds(1));
+        }
+        Err(_) => {
+            delivery.status = "pending".to_owned();
+            delivery.last_http_status = None;
+            delivery.next_retry_at =
+                Some(time::OffsetDateTime::now_utc() + time::Duration::seconds(1));
+        }
+    }
+
+    let mut update_tx = store.begin().await?;
+    update_tx.update_webhook_delivery(&delivery).await?;
+    update_tx.commit().await?;
+    Ok(())
+}
+
+fn sign(secret: &str, timestamp: &str, body: &str) -> String {
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts a key of any length");
+    mac.update(timestamp.as_bytes());
+    mac.update(b".");
+    mac.update(body.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sha256={hex}")
 }

@@ -897,6 +897,38 @@ pub struct OutboxEventRow {
     pub published: bool,
 }
 
+/// Headquarters webhook endpoint. `secret` is stored for signing and omitted from list responses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookEndpointRow {
+    /// Endpoint UUID.
+    pub id: Uuid,
+    /// Subscriber URL.
+    pub url: String,
+    /// HMAC signing secret.
+    pub secret: String,
+    /// True when the endpoint no longer receives deliveries.
+    pub disabled: bool,
+}
+
+/// One webhook delivery attempt record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookDeliveryRow {
+    /// Delivery UUID.
+    pub id: Uuid,
+    /// Endpoint that receives the event.
+    pub endpoint_id: Uuid,
+    /// Outbox event being delivered.
+    pub event_id: Uuid,
+    /// Attempts made so far.
+    pub attempt: i32,
+    /// `pending`, `delivered`, or `failed`.
+    pub status: String,
+    /// Last HTTP status, when a response arrived.
+    pub last_http_status: Option<i32>,
+    /// When the next attempt may run.
+    pub next_retry_at: Option<OffsetDateTime>,
+}
+
 /// Read-only audit event projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditRecordRow {
@@ -1051,6 +1083,40 @@ pub trait OrderOutboxPort {
         &mut self,
         event_id: Uuid,
     ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Inserts a webhook endpoint.
+    fn insert_webhook_endpoint(
+        &mut self,
+        endpoint: &WebhookEndpointRow,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Lists webhook endpoints ordered by creation time.
+    fn list_webhook_endpoints(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<WebhookEndpointRow>, PersistError>> + Send;
+
+    /// Disables one webhook endpoint. Returns false when the id is unknown.
+    fn disable_webhook_endpoint(
+        &mut self,
+        endpoint_id: Uuid,
+    ) -> impl Future<Output = Result<bool, PersistError>> + Send;
+
+    /// Inserts a pending delivery when this endpoint has not yet recorded the event.
+    fn insert_webhook_delivery(
+        &mut self,
+        delivery: &WebhookDeliveryRow,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Updates attempt, status, last HTTP status, and next retry for one delivery.
+    fn update_webhook_delivery(
+        &mut self,
+        delivery: &WebhookDeliveryRow,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Lists webhook deliveries ordered by creation time.
+    fn list_webhook_deliveries(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<WebhookDeliveryRow>, PersistError>> + Send;
 
     /// Lists recent audit events ordered by creation time descending.
     fn list_audit_records(
