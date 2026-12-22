@@ -606,6 +606,16 @@ pub trait CatalogInventoryPort {
         reservation_id: Uuid,
     ) -> impl Future<Output = Result<Option<StockReservationRow>, PersistError>> + Send;
 
+    /// Adds returned units back to `on_hand` without changing `reserved`.
+    ///
+    /// Returns `Ok(None)` when the inventory row does not exist.
+    fn restock_on_hand(
+        &mut self,
+        warehouse_id: Uuid,
+        product_id: Uuid,
+        quantity: i64,
+    ) -> impl Future<Output = Result<Option<InventoryLevelRow>, PersistError>> + Send;
+
     /// Marks every active reservation whose deadline is at or before `now` as
     /// `expired` and returns its units to available stock. Returns the expired rows.
     fn expire_stale_reservations(
@@ -665,6 +675,25 @@ pub struct OrderRow {
     pub shipping_minor: i64,
     /// Chosen shipping quote UUID, when a quote is stored on the order.
     pub shipping_quote_id: Option<Uuid>,
+    /// Sum of recorded refunds in minor currency units. Sale totals stay unchanged.
+    pub refunded_minor: i64,
+}
+
+/// Persisted return of one order line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderReturnRow {
+    /// Return UUID.
+    pub id: Uuid,
+    /// Owning order UUID.
+    pub order_id: Uuid,
+    /// Returned line UUID.
+    pub line_id: Uuid,
+    /// Optional caller return reference.
+    pub return_ref: Option<String>,
+    /// Refund recorded with this return, in minor currency units.
+    pub refund_minor: i64,
+    /// Caller-supplied idempotency key for this return.
+    pub idempotency_key: String,
 }
 
 /// Persisted order line row. An order owns one or more lines.
@@ -688,6 +717,12 @@ pub struct OrderLineRow {
     pub line_subtotal_minor: i64,
     /// Stock reservation UUID held for this line, if any.
     pub reservation_id: Option<Uuid>,
+    /// Line fulfillment state: `open`, `fulfilled`, or `cancelled`.
+    pub fulfillment_state: String,
+    /// Fulfillment reference stored when the line is fulfilled.
+    pub fulfillment_ref: Option<String>,
+    /// Time the line was marked fulfilled.
+    pub fulfilled_at: Option<OffsetDateTime>,
 }
 
 /// Parameters for an atomic order state transition.
@@ -858,6 +893,40 @@ pub struct OutboxEventRow {
     pub topic: String,
     /// JSON payload.
     pub payload: serde_json::Value,
+    /// True after the dispatcher has finished bookkeeping for this row.
+    pub published: bool,
+}
+
+/// Headquarters webhook endpoint. `secret` is stored for signing and omitted from list responses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookEndpointRow {
+    /// Endpoint UUID.
+    pub id: Uuid,
+    /// Subscriber URL.
+    pub url: String,
+    /// HMAC signing secret.
+    pub secret: String,
+    /// True when the endpoint no longer receives deliveries.
+    pub disabled: bool,
+}
+
+/// One webhook delivery attempt record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookDeliveryRow {
+    /// Delivery UUID.
+    pub id: Uuid,
+    /// Endpoint that receives the event.
+    pub endpoint_id: Uuid,
+    /// Outbox event being delivered.
+    pub event_id: Uuid,
+    /// Attempts made so far.
+    pub attempt: i32,
+    /// `pending`, `delivered`, or `failed`.
+    pub status: String,
+    /// Last HTTP status, when a response arrived.
+    pub last_http_status: Option<i32>,
+    /// When the next attempt may run.
+    pub next_retry_at: Option<OffsetDateTime>,
 }
 
 /// Read-only audit event projection.
@@ -935,10 +1004,125 @@ pub trait OrderOutboxPort {
         lines: &[OrderLineRow],
     ) -> impl Future<Output = Result<(), PersistError>> + Send;
 
+    /// Loads one order and locks its row until the transaction ends.
+    fn lock_order(
+        &mut self,
+        id: Uuid,
+    ) -> impl Future<Output = Result<Option<OrderRow>, PersistError>> + Send;
+
+    /// Marks one open line fulfilled when it belongs to `order_id`.
+    ///
+    /// Returns `Ok(None)` when the line is missing or is no longer open.
+    fn fulfill_open_line(
+        &mut self,
+        order_id: Uuid,
+        line_id: Uuid,
+        fulfillment_ref: &str,
+    ) -> impl Future<Output = Result<Option<OrderLineRow>, PersistError>> + Send;
+
+    /// Returns the line ids stored for one order fulfillment idempotency key.
+    fn find_order_fulfillment(
+        &mut self,
+        order_id: Uuid,
+        idempotency_key: &str,
+    ) -> impl Future<Output = Result<Option<Vec<Uuid>>, PersistError>> + Send;
+
+    /// Records the line ids fulfilled under one order idempotency key.
+    fn insert_order_fulfillment(
+        &mut self,
+        order_id: Uuid,
+        idempotency_key: &str,
+        line_ids: &[Uuid],
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Inserts one line return.
+    fn insert_order_return(
+        &mut self,
+        row: &OrderReturnRow,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Loads the return stored for one order idempotency key.
+    fn find_order_return_by_key(
+        &mut self,
+        order_id: Uuid,
+        idempotency_key: &str,
+    ) -> impl Future<Output = Result<Option<OrderReturnRow>, PersistError>> + Send;
+
+    /// Loads the return stored for one line, if that line was already returned.
+    fn find_order_return_by_line(
+        &mut self,
+        line_id: Uuid,
+    ) -> impl Future<Output = Result<Option<OrderReturnRow>, PersistError>> + Send;
+
+    /// Lists returns for one order ordered by return id.
+    fn list_order_returns(
+        &mut self,
+        order_id: Uuid,
+    ) -> impl Future<Output = Result<Vec<OrderReturnRow>, PersistError>> + Send;
+
+    /// Adds `amount` to `orders.refunded_minor` and returns the updated order.
+    fn add_refunded_minor(
+        &mut self,
+        order_id: Uuid,
+        amount: i64,
+    ) -> impl Future<Output = Result<Option<OrderRow>, PersistError>> + Send;
+
     /// Lists outbox events ordered by creation time ascending.
     fn list_outbox_events(
         &mut self,
     ) -> impl Future<Output = Result<Vec<OutboxEventRow>, PersistError>> + Send;
+
+    /// Claims unpublished lifecycle rows whose lease is absent or expired.
+    fn claim_lifecycle_outbox(
+        &mut self,
+        limit: i64,
+    ) -> impl Future<Output = Result<Vec<OutboxEventRow>, PersistError>> + Send;
+
+    /// Marks one claimed outbox row published.
+    fn mark_outbox_published(
+        &mut self,
+        event_id: Uuid,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Inserts a webhook endpoint.
+    fn insert_webhook_endpoint(
+        &mut self,
+        endpoint: &WebhookEndpointRow,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Lists webhook endpoints ordered by creation time.
+    fn list_webhook_endpoints(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<WebhookEndpointRow>, PersistError>> + Send;
+
+    /// Disables one webhook endpoint. Returns false when the id is unknown.
+    fn disable_webhook_endpoint(
+        &mut self,
+        endpoint_id: Uuid,
+    ) -> impl Future<Output = Result<bool, PersistError>> + Send;
+
+    /// Inserts a pending delivery when this endpoint has not yet recorded the event.
+    fn insert_webhook_delivery(
+        &mut self,
+        delivery: &WebhookDeliveryRow,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Updates attempt, status, last HTTP status, and next retry for one delivery.
+    fn update_webhook_delivery(
+        &mut self,
+        delivery: &WebhookDeliveryRow,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Lists webhook deliveries ordered by creation time.
+    fn list_webhook_deliveries(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<WebhookDeliveryRow>, PersistError>> + Send;
+
+    /// Moves one delivery's next retry into the past so a test can dispatch again.
+    fn mark_webhook_delivery_due(
+        &mut self,
+        delivery_id: Uuid,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
 
     /// Lists recent audit events ordered by creation time descending.
     fn list_audit_records(

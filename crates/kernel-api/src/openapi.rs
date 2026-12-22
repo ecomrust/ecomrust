@@ -92,16 +92,13 @@ async fn openapi_spec() -> Json<Value> {
                 "get": { "summary": "Get order by ID within caller scope" }
             },
             "/v1/orders/{id}/authorize": {
-                "post": { "summary": "Authorize manual payment (pending -> authorized)" }
+                "post": { "summary": "Authorize payment (pending -> authorized). An installed payment plugin is called first; with no payment plugin the manual payment_ref is stored." }
             },
             "/v1/orders/{id}/capture": {
-                "post": { "summary": "Capture authorized manual payment (authorized -> paid)" }
+                "post": { "summary": "Capture authorized payment (authorized -> paid). An installed payment plugin is called first." }
             },
             "/v1/orders/{id}/pay": {
-                "post": { "summary": "Record manual payment (pending|authorized -> paid)" }
-            },
-            "/v1/orders/{id}/fulfill": {
-                "post": { "summary": "Fulfill paid order and commit reservation (paid -> fulfilled)" }
+                "post": { "summary": "Record payment (pending|authorized -> paid). An installed payment plugin captures first; with no payment plugin the manual payment_ref is required." }
             },
             "/v1/orders/{id}/cancel": {
                 "post": { "summary": "Cancel order and release reservation (pending|authorized -> cancelled)" }
@@ -137,6 +134,9 @@ async fn openapi_spec() -> Json<Value> {
             product_media_paths(),
             order_draft_paths(),
             promotion_paths(),
+            fulfillment_paths(),
+            webhook_paths(),
+            payment_paths(),
         ] {
             if let Value::Object(map) = extra {
                 paths.extend(map);
@@ -162,6 +162,22 @@ fn order_draft_paths() -> Value {
             },
             "/v1/order-drafts/{id}/cancel": {
                 "post": { "summary": "Cancel a draft (draft -> cancelled). Draft lines hold no stock, so nothing is released. Returns 409 if the order is not a draft." }
+            }
+    })
+}
+
+/// Fulfillment paths. Built apart from the main document so the `json!` macro
+/// stays within its recursion limit.
+fn fulfillment_paths() -> Value {
+    json!({
+            "/v1/orders/{id}/fulfill": {
+                "post": { "summary": "Fulfill paid order: the paid order is fulfilled and every still-open line is closed" }
+            },
+            "/v1/orders/{id}/fulfillments": {
+                "post": { "summary": "Fulfill the named order lines on a paid order. Body requires fulfillment_ref, line_ids, and idempotency_key. Requires order.write; warehouse staff may fulfill only lines in their warehouse binding." }
+            },
+            "/v1/orders/{id}/returns": {
+                "post": { "summary": "Return one paid or fulfilled order line and restock it. Optional refund_minor is recorded by the kernel. A recorded refund calls an installed payment plugin. With no payment plugin the kernel records the refund without a processor. A refund above the remaining captured amount is rejected." }
             }
     })
 }
@@ -243,5 +259,25 @@ fn product_media_paths() -> Value {
                     }
                 }
             }
+    })
+}
+
+fn webhook_paths() -> Value {
+    json!({
+        "/v1/webhooks": {
+            "get": { "summary": "List headquarters webhook endpoints without the signing secret" },
+            "post": { "summary": "Register a headquarters webhook endpoint and return the signing secret once" }
+        },
+        "/v1/webhooks/{id}/disable": {
+            "post": { "summary": "Disable a headquarters webhook endpoint" }
+        }
+    })
+}
+
+fn payment_paths() -> Value {
+    json!({
+        "/v1/payments/sandbox": {
+            "put": { "summary": "Store the sandbox processor origin. Headquarters order.write is required. An installed payment plugin is then called for authorize, capture, and recorded refunds. Tests use a local fake." }
+        }
     })
 }

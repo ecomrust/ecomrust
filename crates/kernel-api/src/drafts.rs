@@ -374,8 +374,14 @@ pub async fn create_draft_route(
         discount_minor: 0,
         shipping_minor: 0,
         shipping_quote_id: None,
+        refunded_minor: 0,
     };
     let created = match tx.create_order(&row).await {
+        Ok(existing) if existing.id != row.id => {
+            // A concurrent create with the same key committed first. Return that draft.
+            let _ = tx.rollback().await;
+            return replay_draft(&state, actor_id, key).await;
+        }
         Ok(o) => o,
         Err(PersistError::Conflict { .. }) => {
             // A concurrent create with the same key won the unique index. Return its draft.
@@ -532,6 +538,9 @@ pub async fn replace_draft_route(
             unit_price_minor: p.unit_price_minor,
             line_subtotal_minor: p.unit_price_minor.saturating_mul(p.quantity),
             reservation_id: None,
+            fulfillment_state: "open".to_owned(),
+            fulfillment_ref: None,
+            fulfilled_at: None,
         })
         .collect();
     if let Err(e) = tx.replace_order_lines(row.id, &lines).await {
@@ -716,6 +725,9 @@ pub async fn place_draft_route(
             unit_price_minor: p.unit_price_minor,
             line_subtotal_minor: p.unit_price_minor.saturating_mul(p.quantity),
             reservation_id: Some(reservation_id),
+            fulfillment_state: "open".to_owned(),
+            fulfillment_ref: None,
+            fulfilled_at: None,
         });
     }
     if let Err(e) = tx.replace_order_lines(row.id, &placed_lines).await {
@@ -794,6 +806,7 @@ pub async fn place_draft_route(
             "currency": updated.currency,
             "line_count": placed_lines.len(),
         }),
+        published: false,
     };
     if let Err(e) = tx.append_outbox_event(&event).await {
         let _ = tx.rollback().await;

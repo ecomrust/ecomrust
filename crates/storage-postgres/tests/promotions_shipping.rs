@@ -54,6 +54,7 @@ fn draft_order(vendor_id: Uuid) -> OrderRow {
         discount_minor: 0,
         shipping_minor: 0,
         shipping_quote_id: None,
+        refunded_minor: 0,
     }
 }
 

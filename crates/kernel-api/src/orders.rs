@@ -4,18 +4,54 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use kernel::{Permission, ResourceRef};
+use kernel::{Permission, ResourceRef, load_staff_scope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use storage_contract::{
-    AuditEvent, CatalogInventoryPort, OrderLineRow, OrderOutboxPort, OrderRow, OrderTransition,
-    OutboxEventRow, PromotionRow, ReserveOutcome, StockReservationRow, StoragePort, StorageTx,
+    AuditEvent, CatalogInventoryPort, OrderLineRow, OrderOutboxPort, OrderReturnRow, OrderRow,
+    OrderTransition, OutboxEventRow, PromotionRow, ReserveOutcome, StockReservationRow,
+    StoragePort, StorageTx,
 };
+use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::catalog::{ORDER_RESERVATION_TTL_SECONDS, authenticate_session, authorize_user};
+use crate::catalog::{
+    ORDER_RESERVATION_TTL_SECONDS, authenticate_session, authorize_fulfillment_warehouses,
+    authorize_user, require_order_write,
+};
+
+/// Warehouse staff may fulfill a bound line and still cannot read the vendor order.
+/// Their fulfillment response includes only lines in their warehouse binding.
+async fn lines_for_fulfillment_response(
+    state: &AppState,
+    actor_id: Uuid,
+    vendor_id: Uuid,
+    lines: Vec<OrderLineRow>,
+) -> Result<Vec<OrderLineRow>, Response> {
+    let scope = load_staff_scope(state.store(), actor_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    if scope.headquarters || scope.vendor_ids.contains(&vendor_id) {
+        return Ok(lines);
+    }
+    Ok(lines
+        .into_iter()
+        .filter(|line| scope.warehouse_ids.contains(&line.warehouse_id))
+        .collect())
+}
+
+fn same_line_set(left: &[Uuid], right: &[Uuid]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut left = left.to_vec();
+    let mut right = right.to_vec();
+    left.sort_unstable();
+    right.sort_unstable();
+    left == right
+}
 
 pub(crate) fn error_response(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
@@ -61,6 +97,32 @@ pub struct FulfillOrderRequest {
     pub idempotency_key: Option<String>,
 }
 
+/// Request payload for `POST /v1/orders/{id}/fulfillments`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FulfillLinesRequest {
+    /// Fulfillment reference stored on each named line.
+    pub fulfillment_ref: String,
+    /// Open line ids to fulfill in this request.
+    pub line_ids: Vec<Uuid>,
+    /// Required idempotency key for this line fulfillment.
+    pub idempotency_key: String,
+}
+
+/// Request payload for `POST /v1/orders/{id}/returns`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReturnLineRequest {
+    /// Line to return.
+    pub line_id: Uuid,
+    /// Required idempotency key for this return.
+    pub idempotency_key: String,
+    /// Optional refund in minor currency units. Omitted means no refund.
+    pub refund_minor: Option<i64>,
+    /// Optional return reference.
+    pub return_ref: Option<String>,
+}
+
 /// Query parameters for `GET /v1/audit`.
 #[derive(Debug, Deserialize)]
 pub struct AuditQuery {
@@ -102,12 +164,47 @@ pub struct OrderResponse {
     pub shipping_minor: i64,
     /// Chosen shipping quote UUID, when present.
     pub shipping_quote_id: Option<Uuid>,
+    /// Sum of recorded refunds in minor currency units.
+    pub refunded_minor: i64,
+    /// Line returns. Present on get and return responses; omitted elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub returns: Option<Vec<OrderReturnResponse>>,
+}
+
+/// Return JSON DTO.
+#[derive(Debug, Serialize)]
+pub struct OrderReturnResponse {
+    /// Return UUID.
+    pub id: Uuid,
+    /// Returned line UUID.
+    pub line_id: Uuid,
+    /// Optional return reference.
+    pub return_ref: Option<String>,
+    /// Refund recorded with this return, in minor currency units.
+    pub refund_minor: i64,
+}
+
+impl From<OrderReturnRow> for OrderReturnResponse {
+    fn from(row: OrderReturnRow) -> Self {
+        Self {
+            id: row.id,
+            line_id: row.line_id,
+            return_ref: row.return_ref,
+            refund_minor: row.refund_minor,
+        }
+    }
 }
 
 impl OrderResponse {
     /// Attaches the order's lines to this response.
     pub(crate) fn with_lines(mut self, lines: Vec<OrderLineRow>) -> Self {
         self.lines = Some(lines.into_iter().map(OrderLineResponse::from).collect());
+        self
+    }
+
+    /// Attaches the order's returns to this response.
+    pub(crate) fn with_returns(mut self, returns: Vec<OrderReturnRow>) -> Self {
+        self.returns = Some(returns.into_iter().map(OrderReturnResponse::from).collect());
         self
     }
 }
@@ -123,6 +220,12 @@ pub struct OrderLineResponse {
     pub unit_price_minor: i64,
     pub line_subtotal_minor: i64,
     pub reservation_id: Option<Uuid>,
+    /// Line fulfillment state: `open`, `fulfilled`, or `cancelled`.
+    pub fulfillment_state: String,
+    /// Fulfillment reference stored when the line is fulfilled.
+    pub fulfillment_ref: Option<String>,
+    /// Time the line was marked fulfilled, as RFC 3339.
+    pub fulfilled_at: Option<String>,
 }
 
 impl From<OrderLineRow> for OrderLineResponse {
@@ -136,6 +239,11 @@ impl From<OrderLineRow> for OrderLineResponse {
             unit_price_minor: r.unit_price_minor,
             line_subtotal_minor: r.line_subtotal_minor,
             reservation_id: r.reservation_id,
+            fulfillment_state: r.fulfillment_state,
+            fulfillment_ref: r.fulfillment_ref,
+            fulfilled_at: r
+                .fulfilled_at
+                .map(|at| at.format(&Rfc3339).unwrap_or_default()),
         }
     }
 }
@@ -164,6 +272,8 @@ impl From<OrderRow> for OrderResponse {
             discount_minor: r.discount_minor,
             shipping_minor: r.shipping_minor,
             shipping_quote_id: r.shipping_quote_id,
+            refunded_minor: r.refunded_minor,
+            returns: None,
         }
     }
 }
@@ -382,9 +492,58 @@ pub async fn create_order_route(
         discount_minor: 0,
         shipping_minor: 0,
         shipping_quote_id: None,
+        refunded_minor: 0,
     };
 
     let created = match tx.create_order(&order_row).await {
+        Ok(existing) if existing.id != order_row.id => {
+            // A concurrent create with the same key won. Drop this reservation and return that order.
+            let _ = tx.rollback().await;
+            let mut replay = match state.store().begin().await {
+                Ok(t) => t,
+                Err(e) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+                }
+            };
+            let order = match replay.find_order_by_idempotency_key(idem_key).await {
+                Ok(Some(order)) => order,
+                Ok(None) => {
+                    let _ = replay.rollback().await;
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        "idempotency key is in use; retry",
+                    );
+                }
+                Err(e) => {
+                    let _ = replay.rollback().await;
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+                }
+            };
+            if let Err(r) = authorize_user(
+                &state,
+                actor_id,
+                Permission::OrderWrite,
+                ResourceRef::Vendor(order.vendor_id),
+            )
+            .await
+            {
+                let _ = replay.rollback().await;
+                return r;
+            }
+            let lines = match replay.list_order_lines(order.id).await {
+                Ok(lines) => lines,
+                Err(e) => {
+                    let _ = replay.rollback().await;
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+                }
+            };
+            let _ = replay.commit().await;
+            return (
+                StatusCode::OK,
+                Json(OrderResponse::from(order).with_lines(lines)),
+            )
+                .into_response();
+        }
         Ok(o) => o,
         Err(e) => {
             let _ = tx.rollback().await;
@@ -403,6 +562,9 @@ pub async fn create_order_route(
         unit_price_minor,
         line_subtotal_minor: subtotal_minor,
         reservation_id: Some(reserved_id),
+        fulfillment_state: "open".to_owned(),
+        fulfillment_ref: None,
+        fulfilled_at: None,
     };
     if let Err(e) = tx.insert_order_line(&line).await {
         let _ = tx.rollback().await;
@@ -419,6 +581,7 @@ pub async fn create_order_route(
             "tax_minor": created.tax_minor,
             "currency": created.currency,
         }),
+        published: false,
     };
     if let Err(e) = tx.append_outbox_event(&event).await {
         let _ = tx.rollback().await;
@@ -523,10 +686,21 @@ pub async fn get_order_route(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
+    let returns = match tx.list_order_returns(row.id).await {
+        Ok(returns) => returns,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
     let _ = tx.commit().await;
     (
         StatusCode::OK,
-        Json(OrderResponse::from(row).with_lines(lines)),
+        Json(
+            OrderResponse::from(row)
+                .with_lines(lines)
+                .with_returns(returns),
+        ),
     )
         .into_response()
 }
@@ -586,12 +760,29 @@ pub async fn authorize_order_route(
         return (StatusCode::OK, Json(OrderResponse::from(current))).into_response();
     }
 
+    let payment_ref = match crate::payment::plugin_payment_ref(
+        &state,
+        "authorize",
+        &current,
+        current.total_minor,
+        idem_key,
+    )
+    .await
+    {
+        Ok(Some(plugin_ref)) => plugin_ref,
+        Ok(None) => payment_ref.to_owned(),
+        Err(response) => {
+            let _ = tx.rollback().await;
+            return response;
+        }
+    };
+
     let updated = match tx
         .transition_order_state(OrderTransition {
             id,
             expected_state: "pending",
             next_state: "authorized",
-            payment_ref: Some(payment_ref),
+            payment_ref: Some(payment_ref.as_str()),
             fulfillment_ref: None,
             authorize_idempotency_key: idem_key,
             pay_idempotency_key: None,
@@ -620,6 +811,7 @@ pub async fn authorize_order_route(
             "order_id": updated.id,
             "payment_ref": updated.payment_ref,
         }),
+        published: false,
     };
     if let Err(e) = tx.append_outbox_event(&event).await {
         let _ = tx.rollback().await;
@@ -732,6 +924,23 @@ async fn capture_or_pay_inner(
         "pending"
     };
 
+    let plugin_ref = match crate::payment::plugin_payment_ref(
+        &state,
+        "capture",
+        &current,
+        current.total_minor,
+        idem_key,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(response) => {
+            let _ = tx.rollback().await;
+            return response;
+        }
+    };
+    let payment_ref = plugin_ref.as_deref().or(payment_ref);
+
     let updated = match tx
         .transition_order_state(OrderTransition {
             id,
@@ -780,6 +989,7 @@ async fn capture_or_pay_inner(
             "order_id": updated.id,
             "payment_ref": updated.payment_ref,
         }),
+        published: false,
     };
     if let Err(e) = tx.append_outbox_event(&event).await {
         let _ = tx.rollback().await;
@@ -805,7 +1015,7 @@ async fn capture_or_pay_inner(
     (StatusCode::OK, Json(OrderResponse::from(updated))).into_response()
 }
 
-/// `POST /v1/orders/{id}/fulfill` — completes manual fulfillment (`paid -> fulfilled`) and writes outbox + audit.
+/// `POST /v1/orders/{id}/fulfill` — closes every still-open line, then marks the paid order fulfilled.
 pub async fn fulfill_order_route(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -830,7 +1040,7 @@ pub async fn fulfill_order_route(
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
 
-    let current = match tx.get_order(id).await {
+    let current = match tx.lock_order(id).await {
         Ok(Some(o)) => o,
         Ok(None) => {
             let _ = tx.rollback().await;
@@ -841,13 +1051,47 @@ pub async fn fulfill_order_route(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
-    if let Err(r) = authorize_user(
-        &state,
-        actor_id,
-        Permission::OrderWrite,
-        ResourceRef::Vendor(current.vendor_id),
-    )
-    .await
+    if let Err(r) = require_order_write(&state, actor_id).await {
+        let _ = tx.rollback().await;
+        return r;
+    }
+
+    let lines = match tx.list_order_lines(current.id).await {
+        Ok(lines) => lines,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    // After the order is fulfilled no line stays open. Scope that replay to every
+    // line warehouse so an empty open set cannot skip the warehouse check.
+    let scope_warehouses: Vec<Uuid> = {
+        let open: Vec<Uuid> = lines
+            .iter()
+            .filter(|line| line.fulfillment_state == "open")
+            .map(|line| line.warehouse_id)
+            .collect();
+        if open.is_empty() {
+            lines.iter().map(|line| line.warehouse_id).collect()
+        } else {
+            open
+        }
+    };
+    if lines.is_empty() {
+        if let Err(r) = authorize_user(
+            &state,
+            actor_id,
+            Permission::OrderWrite,
+            ResourceRef::Vendor(current.vendor_id),
+        )
+        .await
+        {
+            let _ = tx.rollback().await;
+            return r;
+        }
+    } else if let Err(r) =
+        authorize_fulfillment_warehouses(&state, actor_id, current.vendor_id, &scope_warehouses)
+            .await
     {
         let _ = tx.rollback().await;
         return r;
@@ -856,34 +1100,696 @@ pub async fn fulfill_order_route(
     if let Some(key) = idem_key
         && current.fulfill_idempotency_key.as_deref() == Some(key)
     {
+        let visible = match lines_for_fulfillment_response(
+            &state,
+            actor_id,
+            current.vendor_id,
+            lines,
+        )
+        .await
+        {
+            Ok(lines) => lines,
+            Err(response) => {
+                let _ = tx.rollback().await;
+                return response;
+            }
+        };
         let _ = tx.commit().await;
-        return (StatusCode::OK, Json(OrderResponse::from(current))).into_response();
+        return (
+            StatusCode::OK,
+            Json(OrderResponse::from(current).with_lines(visible)),
+        )
+            .into_response();
+    }
+    if current.state != "paid" {
+        let _ = tx.rollback().await;
+        return error_response(
+            StatusCode::CONFLICT,
+            &format!("cannot fulfill order from state '{}'", current.state),
+        );
+    }
+
+    for line in lines.iter().filter(|line| line.fulfillment_state == "open") {
+        match tx
+            .fulfill_open_line(current.id, line.id, fulfillment_ref)
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::CONFLICT, "line is already fulfilled");
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
+        }
+    }
+
+    let updated_lines = match tx.list_order_lines(current.id).await {
+        Ok(lines) => lines,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    let updated = match complete_paid_order_if_closed(
+        &mut tx,
+        current,
+        fulfillment_ref,
+        actor_id,
+        &updated_lines,
+        idem_key,
+    )
+    .await
+    {
+        Ok(order) => order,
+        Err(response) => {
+            let _ = tx.rollback().await;
+            return response;
+        }
+    };
+
+    let visible =
+        match lines_for_fulfillment_response(&state, actor_id, updated.vendor_id, updated_lines)
+            .await
+        {
+            Ok(lines) => lines,
+            Err(response) => {
+                let _ = tx.rollback().await;
+                return response;
+            }
+        };
+    if let Err(e) = tx.commit().await {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    tracing::info!(order_id = %updated.id, "order fulfilled");
+    (
+        StatusCode::OK,
+        Json(OrderResponse::from(updated).with_lines(visible)),
+    )
+        .into_response()
+}
+
+/// `POST /v1/orders/{id}/fulfillments` — fulfills named open lines. The order stays paid while any line is open and becomes fulfilled when every line is closed.
+pub async fn fulfill_lines_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<FulfillLinesRequest>,
+) -> Response {
+    let actor_id = match authenticate_session(&state, &headers).await {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let fulfillment_ref = match validate_non_empty(&req.fulfillment_ref, "fulfillment_ref") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let idempotency_key = match validate_non_empty(&req.idempotency_key, "idempotency_key") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if req.line_ids.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "line_ids must not be empty");
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if req.line_ids.iter().any(|line_id| !seen.insert(*line_id)) {
+        return error_response(StatusCode::BAD_REQUEST, "line_ids must be unique");
+    }
+
+    let mut tx = match state.store().begin().await {
+        Ok(t) => t,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+
+    let current = match tx.lock_order(id).await {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::NOT_FOUND, "order not found");
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    if let Err(r) = require_order_write(&state, actor_id).await {
+        let _ = tx.rollback().await;
+        return r;
+    }
+
+    let lines = match tx.list_order_lines(current.id).await {
+        Ok(lines) => lines,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+
+    match tx.find_order_fulfillment(current.id, idempotency_key).await {
+        Ok(Some(stored)) => {
+            let mut stored_warehouses = Vec::with_capacity(stored.len());
+            for line_id in &stored {
+                let Some(line) = lines.iter().find(|line| line.id == *line_id) else {
+                    let _ = tx.rollback().await;
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "stored fulfillment line is missing",
+                    );
+                };
+                stored_warehouses.push(line.warehouse_id);
+            }
+            if let Err(r) = authorize_fulfillment_warehouses(
+                &state,
+                actor_id,
+                current.vendor_id,
+                &stored_warehouses,
+            )
+            .await
+            {
+                let _ = tx.rollback().await;
+                return r;
+            }
+            if !same_line_set(&stored, &req.line_ids) {
+                let _ = tx.rollback().await;
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "idempotency key was used with a different line set",
+                );
+            }
+            let visible =
+                match lines_for_fulfillment_response(&state, actor_id, current.vendor_id, lines)
+                    .await
+                {
+                    Ok(lines) => lines,
+                    Err(response) => {
+                        let _ = tx.rollback().await;
+                        return response;
+                    }
+                };
+            if let Err(e) = tx.rollback().await {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
+            return (
+                StatusCode::OK,
+                Json(OrderResponse::from(current).with_lines(visible)),
+            )
+                .into_response();
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    }
+    if current.state != "paid" {
+        let _ = tx.rollback().await;
+        return error_response(
+            StatusCode::CONFLICT,
+            &format!("cannot fulfill lines from state '{}'", current.state),
+        );
+    }
+
+    let mut requested_warehouses = Vec::with_capacity(req.line_ids.len());
+    for line_id in &req.line_ids {
+        let Some(line) = lines.iter().find(|line| line.id == *line_id) else {
+            let _ = tx.rollback().await;
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "line is not on this order",
+            );
+        };
+        requested_warehouses.push(line.warehouse_id);
+    }
+    if let Err(r) =
+        authorize_fulfillment_warehouses(&state, actor_id, current.vendor_id, &requested_warehouses)
+            .await
+    {
+        let _ = tx.rollback().await;
+        return r;
+    }
+
+    for line_id in &req.line_ids {
+        let Some(line) = lines.iter().find(|line| line.id == *line_id) else {
+            let _ = tx.rollback().await;
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "line is not on this order",
+            );
+        };
+        if line.fulfillment_state != "open" {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::CONFLICT, "line is not open");
+        }
+    }
+
+    for line_id in &req.line_ids {
+        match tx
+            .fulfill_open_line(current.id, *line_id, fulfillment_ref)
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::CONFLICT, "line is already fulfilled");
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
+        }
+    }
+
+    if let Err(e) = tx
+        .insert_order_fulfillment(current.id, idempotency_key, &req.line_ids)
+        .await
+    {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+
+    let line_ids: Vec<String> = req.line_ids.iter().map(ToString::to_string).collect();
+    let payload = json!({
+        "order_id": current.id,
+        "line_ids": line_ids,
+        "fulfillment_ref": fulfillment_ref,
+    })
+    .to_string();
+    let actor_str = actor_id.to_string();
+    let subject_str = current.id.to_string();
+    let audit = AuditEvent {
+        actor: &actor_str,
+        action: "order.lines_fulfilled",
+        subject: Some(&subject_str),
+        payload: Some(payload.as_bytes()),
+    };
+    if let Err(e) = tx.insert_audit(&audit).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+
+    let updated_lines = match tx.list_order_lines(current.id).await {
+        Ok(lines) => lines,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    let order = match complete_paid_order_if_closed(
+        &mut tx,
+        current,
+        fulfillment_ref,
+        actor_id,
+        &updated_lines,
+        None,
+    )
+    .await
+    {
+        Ok(order) => order,
+        Err(response) => {
+            let _ = tx.rollback().await;
+            return response;
+        }
+    };
+    let visible = match lines_for_fulfillment_response(
+        &state,
+        actor_id,
+        order.vendor_id,
+        updated_lines,
+    )
+    .await
+    {
+        Ok(lines) => lines,
+        Err(response) => {
+            let _ = tx.rollback().await;
+            return response;
+        }
+    };
+    if let Err(e) = tx.commit().await {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    tracing::info!(order_id = %order.id, line_count = req.line_ids.len(), "order lines fulfilled");
+    (
+        StatusCode::OK,
+        Json(OrderResponse::from(order).with_lines(visible)),
+    )
+        .into_response()
+}
+
+/// Returns one paid or fulfilled order line, restocks it, and records an optional refund.
+pub async fn return_line_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ReturnLineRequest>,
+) -> Response {
+    let actor_id = match authenticate_session(&state, &headers).await {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let idempotency_key = match validate_non_empty(&req.idempotency_key, "idempotency_key") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let return_ref = match req.return_ref.as_deref() {
+        Some(raw) => match validate_non_empty(raw, "return_ref") {
+            Ok(v) => Some(v.to_owned()),
+            Err(r) => return r,
+        },
+        None => None,
+    };
+    let refund_minor = match req.refund_minor {
+        Some(amount) if amount < 1 => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "refund_minor must be greater than 0",
+            );
+        }
+        Some(amount) => amount,
+        None => 0,
+    };
+
+    let mut tx = match state.store().begin().await {
+        Ok(t) => t,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let current = match tx.lock_order(id).await {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::NOT_FOUND, "order not found");
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    if let Err(r) = require_order_write(&state, actor_id).await {
+        let _ = tx.rollback().await;
+        return r;
+    }
+    let lines = match tx.list_order_lines(current.id).await {
+        Ok(lines) => lines,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+
+    match tx
+        .find_order_return_by_key(current.id, idempotency_key)
+        .await
+    {
+        Ok(Some(stored)) => {
+            let Some(stored_line) = lines.iter().find(|line| line.id == stored.line_id) else {
+                let _ = tx.rollback().await;
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "stored return line is missing",
+                );
+            };
+            if let Err(r) = authorize_fulfillment_warehouses(
+                &state,
+                actor_id,
+                current.vendor_id,
+                &[stored_line.warehouse_id],
+            )
+            .await
+            {
+                let _ = tx.rollback().await;
+                return r;
+            }
+            let same_payload = stored.line_id == req.line_id
+                && stored.refund_minor == refund_minor
+                && stored.return_ref == return_ref;
+            if !same_payload {
+                let _ = tx.rollback().await;
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "idempotency key was already used with a different return",
+                );
+            }
+            return finish_return_response(&state, tx, actor_id, current, lines).await;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    }
+
+    if current.state != "paid" && current.state != "fulfilled" {
+        let _ = tx.rollback().await;
+        return error_response(
+            StatusCode::CONFLICT,
+            "returns require a paid or fulfilled order",
+        );
+    }
+    let Some(line) = lines.iter().find(|line| line.id == req.line_id) else {
+        let _ = tx.rollback().await;
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "line is not on this order",
+        );
+    };
+    if let Err(r) =
+        authorize_fulfillment_warehouses(&state, actor_id, current.vendor_id, &[line.warehouse_id])
+            .await
+    {
+        let _ = tx.rollback().await;
+        return r;
+    }
+    match tx.find_order_return_by_line(line.id).await {
+        Ok(Some(_)) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::CONFLICT, "line is already returned");
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    }
+    if refund_minor > 0
+        && current
+            .refunded_minor
+            .checked_add(refund_minor)
+            .is_none_or(|sum| sum > current.total_minor)
+    {
+        let _ = tx.rollback().await;
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "refund exceeds the remaining captured amount",
+        );
+    }
+    if refund_minor > 0
+        && let Err(response) = crate::payment::plugin_payment_ref(
+            &state,
+            "refund",
+            &current,
+            refund_minor,
+            Some(idempotency_key),
+        )
+        .await
+    {
+        let _ = tx.rollback().await;
+        return response;
+    }
+
+    let warehouse_id = line.warehouse_id;
+    let product_id = line.product_id;
+    let quantity = line.quantity;
+    let line_id = line.id;
+    match tx.restock_on_hand(warehouse_id, product_id, quantity).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "inventory row is missing",
+            );
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    }
+
+    let recorded = OrderReturnRow {
+        id: Uuid::now_v7(),
+        order_id: current.id,
+        line_id,
+        return_ref: return_ref.clone(),
+        refund_minor,
+        idempotency_key: idempotency_key.to_owned(),
+    };
+    if let Err(e) = tx.insert_order_return(&recorded).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    let updated = if refund_minor > 0 {
+        match tx.add_refunded_minor(current.id, refund_minor).await {
+            Ok(Some(order)) => order,
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "order disappeared");
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
+        }
+    } else {
+        current
+    };
+
+    let actor_str = actor_id.to_string();
+    let subject_str = updated.id.to_string();
+    let returned_audit = AuditEvent {
+        actor: &actor_str,
+        action: "order.returned",
+        subject: Some(&subject_str),
+        payload: None,
+    };
+    if let Err(e) = tx.insert_audit(&returned_audit).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    let returned_event = OutboxEventRow {
+        id: Uuid::now_v7(),
+        topic: "order.returned".to_owned(),
+        payload: json!({
+            "order_id": updated.id,
+            "line_id": line_id,
+            "return_id": recorded.id,
+        }),
+        published: false,
+    };
+    if let Err(e) = tx.append_outbox_event(&returned_event).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    if refund_minor > 0 {
+        let refund_audit = AuditEvent {
+            actor: &actor_str,
+            action: "order.refund_recorded",
+            subject: Some(&subject_str),
+            payload: None,
+        };
+        if let Err(e) = tx.insert_audit(&refund_audit).await {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+        let refund_event = OutboxEventRow {
+            id: Uuid::now_v7(),
+            topic: "order.refunded".to_owned(),
+            payload: json!({
+                "order_id": updated.id,
+                "line_id": line_id,
+                "refund_minor": refund_minor,
+                "refunded_minor": updated.refunded_minor,
+            }),
+            published: false,
+        };
+        if let Err(e) = tx.append_outbox_event(&refund_event).await {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    }
+
+    finish_return_response(&state, tx, actor_id, updated, lines).await
+}
+
+async fn finish_return_response<T>(
+    state: &AppState,
+    mut tx: T,
+    actor_id: Uuid,
+    order: OrderRow,
+    lines: Vec<OrderLineRow>,
+) -> Response
+where
+    T: OrderOutboxPort + StorageTx,
+{
+    let returns = match tx.list_order_returns(order.id).await {
+        Ok(returns) => returns,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    let visible_lines =
+        match lines_for_fulfillment_response(state, actor_id, order.vendor_id, lines.clone()).await
+        {
+            Ok(lines) => lines,
+            Err(response) => {
+                let _ = tx.rollback().await;
+                return response;
+            }
+        };
+    let visible_ids: std::collections::BTreeSet<Uuid> =
+        visible_lines.iter().map(|line| line.id).collect();
+    let visible_returns = returns
+        .into_iter()
+        .filter(|row| visible_ids.contains(&row.line_id))
+        .collect();
+    if let Err(e) = tx.commit().await {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    (
+        StatusCode::OK,
+        Json(
+            OrderResponse::from(order)
+                .with_lines(visible_lines)
+                .with_returns(visible_returns),
+        ),
+    )
+        .into_response()
+}
+
+/// Marks a paid order fulfilled when every line is fulfilled or cancelled.
+///
+/// Partial fulfillment leaves the order paid and writes no `order.fulfilled` event.
+async fn complete_paid_order_if_closed<T>(
+    tx: &mut T,
+    current: OrderRow,
+    fulfillment_ref: &str,
+    actor_id: Uuid,
+    lines: &[OrderLineRow],
+    fulfill_idempotency_key: Option<&str>,
+) -> Result<OrderRow, Response>
+where
+    T: OrderOutboxPort + StorageTx,
+{
+    if lines.iter().any(|line| line.fulfillment_state == "open") {
+        return Ok(current);
     }
 
     let updated = match tx
         .transition_order_state(OrderTransition {
-            id,
+            id: current.id,
             expected_state: "paid",
             next_state: "fulfilled",
             payment_ref: None,
             fulfillment_ref: Some(fulfillment_ref),
             authorize_idempotency_key: None,
             pay_idempotency_key: None,
-            fulfill_idempotency_key: idem_key,
+            fulfill_idempotency_key,
         })
         .await
     {
-        Ok(Some(o)) => o,
+        Ok(Some(order)) => order,
         Ok(None) => {
-            let _ = tx.rollback().await;
-            return error_response(
+            return Err(error_response(
                 StatusCode::CONFLICT,
                 &format!("cannot fulfill order from state '{}'", current.state),
-            );
+            ));
         }
         Err(e) => {
-            let _ = tx.rollback().await;
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            return Err(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &e.to_string(),
+            ));
         }
     };
 
@@ -894,10 +1800,13 @@ pub async fn fulfill_order_route(
             "order_id": updated.id,
             "fulfillment_ref": updated.fulfillment_ref,
         }),
+        published: false,
     };
     if let Err(e) = tx.append_outbox_event(&event).await {
-        let _ = tx.rollback().await;
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        return Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &e.to_string(),
+        ));
     }
 
     let actor_str = actor_id.to_string();
@@ -909,14 +1818,12 @@ pub async fn fulfill_order_route(
         payload: None,
     };
     if let Err(e) = tx.insert_audit(&audit).await {
-        let _ = tx.rollback().await;
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        return Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &e.to_string(),
+        ));
     }
-
-    if let Err(e) = tx.commit().await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    (StatusCode::OK, Json(OrderResponse::from(updated))).into_response()
+    Ok(updated)
 }
 
 /// `POST /v1/orders/{id}/cancel` — cancels an unfulfilled order (`pending | authorized -> cancelled`) and releases reservation.
@@ -1017,6 +1924,7 @@ pub async fn cancel_order_route(
         payload: json!({
             "order_id": updated.id,
         }),
+        published: false,
     };
     if let Err(e) = tx.append_outbox_event(&event).await {
         let _ = tx.rollback().await;

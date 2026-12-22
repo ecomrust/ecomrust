@@ -55,6 +55,8 @@ async fn openapi_spec_is_valid_3_1_and_lists_all_mounted_paths() {
         "/v1/orders/{id}/capture",
         "/v1/orders/{id}/pay",
         "/v1/orders/{id}/fulfill",
+        "/v1/orders/{id}/fulfillments",
+        "/v1/orders/{id}/returns",
         "/v1/orders/{id}/cancel",
         "/v1/order-drafts",
         "/v1/order-drafts/{id}",
@@ -66,6 +68,9 @@ async fn openapi_spec_is_valid_3_1_and_lists_all_mounted_paths() {
         "/v1/orders/{id}/shipping-quote",
         "/v1/outbox",
         "/v1/audit",
+        "/v1/webhooks",
+        "/v1/webhooks/{id}/disable",
+        "/v1/payments/sandbox",
         "/v1/plugins",
         "/v1/plugins/seams",
         "/v1/plugins/inspect",
@@ -78,4 +83,31 @@ async fn openapi_spec_is_valid_3_1_and_lists_all_mounted_paths() {
             "OpenAPI spec must document mounted route {path}"
         );
     }
+
+    let fulfill_summary = doc["paths"]["/v1/orders/{id}/fulfill"]["post"]["summary"]
+        .as_str()
+        .expect("published compatibility fulfill summary");
+    assert!(
+        !fulfill_summary.contains("commit reservation"),
+        "published compatibility fulfill summary must not claim a stock commit: {fulfill_summary}"
+    );
+    assert!(
+        fulfill_summary.contains("paid order is fulfilled")
+            && fulfill_summary.contains("every still-open line is closed"),
+        "published compatibility fulfill summary must say the paid order is fulfilled and every still-open line is closed: {fulfill_summary}"
+    );
+    let return_summary = doc["paths"]["/v1/orders/{id}/returns"]["post"]["summary"]
+        .as_str()
+        .expect("published return summary");
+    assert!(
+        return_summary.contains("installed payment plugin"),
+        "published return summary must say a recorded refund calls an installed payment plugin: {return_summary}"
+    );
+    let webhook_summary = doc["paths"]["/v1/webhooks"]["post"]["summary"]
+        .as_str()
+        .expect("published webhook summary");
+    assert!(
+        webhook_summary.contains("signing secret once"),
+        "published webhook summary must say the secret is returned once: {webhook_summary}"
+    );
 }

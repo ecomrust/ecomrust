@@ -2,12 +2,22 @@
 
 use sqlx::Row;
 use storage_contract::{
-    AuditRecordRow, DraftOrderUpdate, OrderLineRow, OrderOutboxPort, OrderRow, OrderTransition,
-    OutboxEventRow, PersistError,
+    AuditRecordRow, DraftOrderUpdate, OrderLineRow, OrderOutboxPort, OrderReturnRow, OrderRow,
+    OrderTransition, OutboxEventRow, PersistError, WebhookDeliveryRow, WebhookEndpointRow,
 };
 use uuid::Uuid;
 
 use crate::PgTx;
+
+fn map_outbox(row: sqlx::postgres::PgRow) -> OutboxEventRow {
+    let published_at: Option<time::OffsetDateTime> = row.get("published_at");
+    OutboxEventRow {
+        id: row.get("id"),
+        topic: row.get("topic"),
+        payload: row.get("payload"),
+        published: published_at.is_some(),
+    }
+}
 
 /// Shared order projection. Every SELECT and RETURNING clause uses this list so
 /// `map_order` always sees the same columns.
@@ -16,11 +26,14 @@ const ORDER_COLUMNS: &str = "id, vendor_id, warehouse_id, product_id, quantity, 
      payment_ref, fulfillment_ref, idempotency_key, \
      authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key, \
      tax_bps, place_idempotency_key, promotion_id, discount_minor, shipping_minor, \
-     shipping_quote_id";
+     shipping_quote_id, refunded_minor";
+
+const RETURN_COLUMNS: &str = "id, order_id, line_id, return_ref, refund_minor, idempotency_key";
 
 /// Shared order line projection.
 const LINE_COLUMNS: &str = "id, order_id, product_id, variant_id, warehouse_id, quantity, \
-     unit_price_minor, line_subtotal_minor, reservation_id";
+     unit_price_minor, line_subtotal_minor, reservation_id, fulfillment_state, \
+     fulfillment_ref, fulfilled_at";
 
 fn map_order(r: &sqlx::postgres::PgRow) -> OrderRow {
     OrderRow {
@@ -48,6 +61,18 @@ fn map_order(r: &sqlx::postgres::PgRow) -> OrderRow {
         discount_minor: r.get("discount_minor"),
         shipping_minor: r.get("shipping_minor"),
         shipping_quote_id: r.get("shipping_quote_id"),
+        refunded_minor: r.get("refunded_minor"),
+    }
+}
+
+fn map_return(r: &sqlx::postgres::PgRow) -> OrderReturnRow {
+    OrderReturnRow {
+        id: r.get("id"),
+        order_id: r.get("order_id"),
+        line_id: r.get("line_id"),
+        return_ref: r.get("return_ref"),
+        refund_minor: r.get("refund_minor"),
+        idempotency_key: r.get("idempotency_key"),
     }
 }
 
@@ -62,6 +87,9 @@ fn map_line(r: &sqlx::postgres::PgRow) -> OrderLineRow {
         unit_price_minor: r.get("unit_price_minor"),
         line_subtotal_minor: r.get("line_subtotal_minor"),
         reservation_id: r.get("reservation_id"),
+        fulfillment_state: r.get("fulfillment_state"),
+        fulfillment_ref: r.get("fulfillment_ref"),
+        fulfilled_at: r.get("fulfilled_at"),
     }
 }
 
@@ -84,9 +112,9 @@ impl OrderOutboxPort for PgTx {
                     payment_ref, fulfillment_ref, idempotency_key, \
                     authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key, \
                     tax_bps, place_idempotency_key, promotion_id, discount_minor, shipping_minor, \
-                    shipping_quote_id) \
+                    shipping_quote_id, refunded_minor) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-                     $18, $19, $20, $21, $22, $23, $24) \
+                     $18, $19, $20, $21, $22, $23, $24, $25) \
              RETURNING {ORDER_COLUMNS}"
         );
         let inserted = sqlx::query(sqlx::AssertSqlSafe(insert_sql))
@@ -114,6 +142,7 @@ impl OrderOutboxPort for PgTx {
             .bind(row.discount_minor)
             .bind(row.shipping_minor)
             .bind(row.shipping_quote_id)
+            .bind(row.refunded_minor)
             .fetch_one(&mut **tx)
             .await
             .map_err(crate::error_map::map_sqlx)?;
@@ -254,8 +283,9 @@ impl OrderOutboxPort for PgTx {
         let tx = self.tx_mut()?;
         sqlx::query(
             "INSERT INTO order_lines (id, order_id, product_id, variant_id, warehouse_id, \
-                    quantity, unit_price_minor, line_subtotal_minor, reservation_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                    quantity, unit_price_minor, line_subtotal_minor, reservation_id, \
+                    fulfillment_state, fulfillment_ref, fulfilled_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(line.id)
         .bind(line.order_id)
@@ -266,6 +296,9 @@ impl OrderOutboxPort for PgTx {
         .bind(line.unit_price_minor)
         .bind(line.line_subtotal_minor)
         .bind(line.reservation_id)
+        .bind(&line.fulfillment_state)
+        .bind(&line.fulfillment_ref)
+        .bind(line.fulfilled_at)
         .execute(&mut **tx)
         .await
         .map_err(crate::error_map::map_sqlx)?;
@@ -300,8 +333,9 @@ impl OrderOutboxPort for PgTx {
         for line in lines {
             sqlx::query(
                 "INSERT INTO order_lines (id, order_id, product_id, variant_id, warehouse_id, \
-                        quantity, unit_price_minor, line_subtotal_minor, reservation_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                        quantity, unit_price_minor, line_subtotal_minor, reservation_id, \
+                        fulfillment_state, fulfillment_ref, fulfilled_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
             )
             .bind(line.id)
             .bind(order_id)
@@ -312,6 +346,9 @@ impl OrderOutboxPort for PgTx {
             .bind(line.unit_price_minor)
             .bind(line.line_subtotal_minor)
             .bind(line.reservation_id)
+            .bind(&line.fulfillment_state)
+            .bind(&line.fulfillment_ref)
+            .bind(line.fulfilled_at)
             .execute(&mut **tx)
             .await
             .map_err(crate::error_map::map_sqlx)?;
@@ -319,21 +356,342 @@ impl OrderOutboxPort for PgTx {
         Ok(())
     }
 
+    async fn lock_order(&mut self, id: Uuid) -> Result<Option<OrderRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let sql = format!("SELECT {ORDER_COLUMNS} FROM orders WHERE id = $1 FOR UPDATE");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(crate::error_map::map_sqlx)?;
+        Ok(row.as_ref().map(map_order))
+    }
+
+    async fn fulfill_open_line(
+        &mut self,
+        order_id: Uuid,
+        line_id: Uuid,
+        fulfillment_ref: &str,
+    ) -> Result<Option<OrderLineRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let sql = format!(
+            "UPDATE order_lines \
+             SET fulfillment_state = 'fulfilled', \
+                 fulfillment_ref = $3, \
+                 fulfilled_at = now() \
+             WHERE id = $1 AND order_id = $2 AND fulfillment_state = 'open' \
+             RETURNING {LINE_COLUMNS}"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(line_id)
+            .bind(order_id)
+            .bind(fulfillment_ref)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(crate::error_map::map_sqlx)?;
+        Ok(row.as_ref().map(map_line))
+    }
+
+    async fn find_order_fulfillment(
+        &mut self,
+        order_id: Uuid,
+        idempotency_key: &str,
+    ) -> Result<Option<Vec<Uuid>>, PersistError> {
+        let tx = self.tx_mut()?;
+        let row = sqlx::query(
+            "SELECT line_ids FROM order_fulfillments \
+             WHERE order_id = $1 AND idempotency_key = $2",
+        )
+        .bind(order_id)
+        .bind(idempotency_key)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(row.map(|r| r.get("line_ids")))
+    }
+
+    async fn insert_order_fulfillment(
+        &mut self,
+        order_id: Uuid,
+        idempotency_key: &str,
+        line_ids: &[Uuid],
+    ) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "INSERT INTO order_fulfillments (order_id, idempotency_key, line_ids) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(order_id)
+        .bind(idempotency_key)
+        .bind(line_ids)
+        .execute(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(())
+    }
+
+    async fn insert_order_return(&mut self, row: &OrderReturnRow) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "INSERT INTO order_returns \
+             (id, order_id, line_id, return_ref, refund_minor, idempotency_key) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(row.id)
+        .bind(row.order_id)
+        .bind(row.line_id)
+        .bind(&row.return_ref)
+        .bind(row.refund_minor)
+        .bind(&row.idempotency_key)
+        .execute(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(())
+    }
+
+    async fn find_order_return_by_key(
+        &mut self,
+        order_id: Uuid,
+        idempotency_key: &str,
+    ) -> Result<Option<OrderReturnRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let sql = format!(
+            "SELECT {RETURN_COLUMNS} FROM order_returns \
+             WHERE order_id = $1 AND idempotency_key = $2"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(order_id)
+            .bind(idempotency_key)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(crate::error_map::map_sqlx)?;
+        Ok(row.as_ref().map(map_return))
+    }
+
+    async fn find_order_return_by_line(
+        &mut self,
+        line_id: Uuid,
+    ) -> Result<Option<OrderReturnRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let sql = format!("SELECT {RETURN_COLUMNS} FROM order_returns WHERE line_id = $1");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(line_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(crate::error_map::map_sqlx)?;
+        Ok(row.as_ref().map(map_return))
+    }
+
+    async fn list_order_returns(
+        &mut self,
+        order_id: Uuid,
+    ) -> Result<Vec<OrderReturnRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let sql =
+            format!("SELECT {RETURN_COLUMNS} FROM order_returns WHERE order_id = $1 ORDER BY id");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(order_id)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(crate::error_map::map_sqlx)?;
+        Ok(rows.iter().map(map_return).collect())
+    }
+
+    async fn add_refunded_minor(
+        &mut self,
+        order_id: Uuid,
+        amount: i64,
+    ) -> Result<Option<OrderRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let sql = format!(
+            "UPDATE orders SET refunded_minor = refunded_minor + $2, updated_at = now() \
+             WHERE id = $1 RETURNING {ORDER_COLUMNS}"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(order_id)
+            .bind(amount)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(crate::error_map::map_sqlx)?;
+        Ok(row.as_ref().map(map_order))
+    }
+
     async fn list_outbox_events(&mut self) -> Result<Vec<OutboxEventRow>, PersistError> {
         let tx = self.tx_mut()?;
-        let rows =
-            sqlx::query("SELECT id, topic, payload FROM outbox_events ORDER BY created_at ASC")
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(crate::error_map::map_sqlx)?;
+        let rows = sqlx::query(
+            "SELECT id, topic, payload, published_at FROM outbox_events ORDER BY created_at ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(rows.into_iter().map(map_outbox).collect())
+    }
+
+    async fn claim_lifecycle_outbox(
+        &mut self,
+        limit: i64,
+    ) -> Result<Vec<OutboxEventRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let rows = sqlx::query(
+            "UPDATE outbox_events SET claimed_until = now() + interval '30 seconds' \
+             WHERE id IN ( \
+               SELECT id FROM outbox_events \
+               WHERE published_at IS NULL \
+                 AND (claimed_until IS NULL OR claimed_until < now()) \
+                 AND topic IN ( \
+                   'order.created', 'order.placed', 'order.authorized', 'order.paid', \
+                   'order.fulfilled', 'order.cancelled', 'order.returned', 'order.refunded' \
+                 ) \
+               ORDER BY created_at ASC \
+               FOR UPDATE SKIP LOCKED \
+               LIMIT $1 \
+             ) \
+             RETURNING id, topic, payload, published_at",
+        )
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(rows.into_iter().map(map_outbox).collect())
+    }
+
+    async fn mark_outbox_published(&mut self, event_id: Uuid) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "UPDATE outbox_events SET published_at = now(), claimed_until = NULL WHERE id = $1",
+        )
+        .bind(event_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(())
+    }
+
+    async fn insert_webhook_endpoint(
+        &mut self,
+        endpoint: &WebhookEndpointRow,
+    ) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "INSERT INTO webhook_endpoints (id, url, secret, disabled) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(endpoint.id)
+        .bind(&endpoint.url)
+        .bind(&endpoint.secret)
+        .bind(endpoint.disabled)
+        .execute(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(())
+    }
+
+    async fn list_webhook_endpoints(&mut self) -> Result<Vec<WebhookEndpointRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let rows = sqlx::query(
+            "SELECT id, url, secret, disabled FROM webhook_endpoints ORDER BY created_at ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
         Ok(rows
             .into_iter()
-            .map(|r| OutboxEventRow {
-                id: r.get("id"),
-                topic: r.get("topic"),
-                payload: r.get("payload"),
+            .map(|row| WebhookEndpointRow {
+                id: row.get("id"),
+                url: row.get("url"),
+                secret: row.get("secret"),
+                disabled: row.get("disabled"),
             })
             .collect())
+    }
+
+    async fn disable_webhook_endpoint(&mut self, endpoint_id: Uuid) -> Result<bool, PersistError> {
+        let tx = self.tx_mut()?;
+        let result = sqlx::query("UPDATE webhook_endpoints SET disabled = TRUE WHERE id = $1")
+            .bind(endpoint_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(crate::error_map::map_sqlx)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn insert_webhook_delivery(
+        &mut self,
+        delivery: &WebhookDeliveryRow,
+    ) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "INSERT INTO webhook_deliveries \
+             (id, endpoint_id, event_id, attempt, status, last_http_status, next_retry_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT (endpoint_id, event_id) DO NOTHING",
+        )
+        .bind(delivery.id)
+        .bind(delivery.endpoint_id)
+        .bind(delivery.event_id)
+        .bind(delivery.attempt)
+        .bind(&delivery.status)
+        .bind(delivery.last_http_status)
+        .bind(delivery.next_retry_at)
+        .execute(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(())
+    }
+
+    async fn update_webhook_delivery(
+        &mut self,
+        delivery: &WebhookDeliveryRow,
+    ) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "UPDATE webhook_deliveries \
+             SET attempt = $2, status = $3, last_http_status = $4, next_retry_at = $5 \
+             WHERE id = $1",
+        )
+        .bind(delivery.id)
+        .bind(delivery.attempt)
+        .bind(&delivery.status)
+        .bind(delivery.last_http_status)
+        .bind(delivery.next_retry_at)
+        .execute(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(())
+    }
+
+    async fn list_webhook_deliveries(&mut self) -> Result<Vec<WebhookDeliveryRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let rows = sqlx::query(
+            "SELECT id, endpoint_id, event_id, attempt, status, last_http_status, next_retry_at \
+             FROM webhook_deliveries ORDER BY created_at ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| WebhookDeliveryRow {
+                id: row.get("id"),
+                endpoint_id: row.get("endpoint_id"),
+                event_id: row.get("event_id"),
+                attempt: row.get("attempt"),
+                status: row.get("status"),
+                last_http_status: row.get("last_http_status"),
+                next_retry_at: row.get("next_retry_at"),
+            })
+            .collect())
+    }
+
+    async fn mark_webhook_delivery_due(&mut self, delivery_id: Uuid) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "UPDATE webhook_deliveries SET next_retry_at = now() - interval '1 second' WHERE id = $1",
+        )
+        .bind(delivery_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(())
     }
 
     async fn list_audit_records(

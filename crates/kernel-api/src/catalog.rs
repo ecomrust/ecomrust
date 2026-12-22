@@ -940,6 +940,39 @@ pub(crate) async fn authorize_user(
     }
 }
 
+/// Requires the `order.write` grant. Catalog scope does not add a vendor or warehouse check.
+pub(crate) async fn require_order_write(state: &AppState, user_id: Uuid) -> Result<(), Response> {
+    authorize_user(state, user_id, Permission::OrderWrite, ResourceRef::Catalog).await
+}
+
+/// Allows headquarters or the order's vendor to fulfill any line.
+///
+/// Any other caller must hold a warehouse binding for every requested line.
+/// A line outside that binding records `rbac.deny` and returns 403.
+pub(crate) async fn authorize_fulfillment_warehouses(
+    state: &AppState,
+    user_id: Uuid,
+    vendor_id: Uuid,
+    warehouse_ids: &[Uuid],
+) -> Result<(), Response> {
+    let scope = load_staff_scope(state.store(), user_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    if scope.headquarters || scope.vendor_ids.contains(&vendor_id) {
+        return Ok(());
+    }
+    for warehouse_id in warehouse_ids {
+        authorize_user(
+            state,
+            user_id,
+            Permission::OrderWrite,
+            ResourceRef::Warehouse(*warehouse_id),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn require_permission(
     state: &AppState,
     headers: &HeaderMap,

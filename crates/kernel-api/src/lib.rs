@@ -18,14 +18,18 @@ mod config;
 mod drafts;
 mod health;
 mod media;
+pub(crate) mod notify;
 mod openapi;
 mod orders;
+mod payment;
 mod plugins;
 mod promotions;
 mod session;
+mod webhooks;
 
 pub use config::{Config, ConfigError};
 pub use health::{AppState, HealthStatus, health};
+pub use notify::{DispatchReport, dispatch_outbox, run_outbox_worker};
 
 use std::time::Duration;
 
@@ -150,9 +154,26 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/orders/{id}/capture", post(orders::capture_order_route))
         .route("/v1/orders/{id}/pay", post(orders::pay_order_route))
         .route("/v1/orders/{id}/fulfill", post(orders::fulfill_order_route))
+        .route(
+            "/v1/orders/{id}/fulfillments",
+            post(orders::fulfill_lines_route),
+        )
+        .route("/v1/orders/{id}/returns", post(orders::return_line_route))
         .route("/v1/orders/{id}/cancel", post(orders::cancel_order_route))
         .route("/v1/outbox", get(orders::list_outbox_route))
         .route("/v1/audit", get(orders::list_audit_route))
+        .route(
+            "/v1/webhooks",
+            post(webhooks::create_webhook_route).get(webhooks::list_webhooks_route),
+        )
+        .route(
+            "/v1/webhooks/{id}/disable",
+            post(webhooks::disable_webhook_route),
+        )
+        .route(
+            "/v1/payments/sandbox",
+            put(payment::put_sandbox_processor_route),
+        )
         .route("/v1/plugins/seams", get(plugins::list_plugin_seams_route))
         .route("/v1/plugins/inspect", post(plugins::inspect_plugin_route))
         .route("/v1/plugins/install", post(plugins::install_plugin_route))
@@ -184,6 +205,7 @@ pub async fn build_app(config: &Config) -> Result<Router, anyhow::Error> {
         .await
         .map_err(|e| anyhow::anyhow!("store connect failed: {e}"))?;
     tokio::spawn(catalog::run_reservation_sweeper(store.clone()));
+    tokio::spawn(notify::run_outbox_worker(store.clone()));
     Ok(router(
         AppState::new(store)
             .with_secure_session_cookie(config.session_cookie_secure())
