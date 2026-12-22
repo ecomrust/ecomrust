@@ -637,6 +637,13 @@ pub async fn place_draft_route(
         }
         Err(e) => {
             let _ = tx.rollback().await;
+            // The placement key is unique across orders, so a reused key fails here.
+            if matches!(e, PersistError::Conflict { .. }) {
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "place idempotency_key is already used by another order",
+                );
+            }
             return internal(e);
         }
     };

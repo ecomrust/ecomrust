@@ -1919,3 +1919,58 @@ async fn draft_lines_must_share_one_currency() {
     .await;
     assert_eq!(mixed.status, 422, "lines in two currencies are rejected");
 }
+
+#[tokio::test]
+async fn place_key_reused_on_another_draft_conflicts_and_reserves_nothing() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, DRAFT_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Reuse Vendor").await;
+    let (product_id, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor, "SKU-REUSE-001", 10).await;
+
+    let first = create_draft(&store, &cookie, vendor, "draft-reuse-1").await;
+    let first_id = first["id"].as_str().expect("draft id");
+    let second = create_draft(&store, &cookie, vendor, "draft-reuse-2").await;
+    let second_id = second["id"].as_str().expect("draft id");
+    for id in [first_id, second_id] {
+        assert_eq!(
+            put_lines(
+                &store,
+                &cookie,
+                id,
+                json!([{"product_id": product_id, "warehouse_id": warehouse_id, "quantity": 2}]),
+            )
+            .await
+            .status,
+            200
+        );
+    }
+
+    assert_eq!(
+        place_draft(&store, &cookie, first_id, "place-reused-key")
+            .await
+            .status,
+        200
+    );
+    let reused = place_draft(&store, &cookie, second_id, "place-reused-key").await;
+    assert_eq!(
+        reused.status, 409,
+        "a placement key already used by another order conflicts"
+    );
+
+    let (_, reserved) = stock_levels(&store, &cookie, &warehouse_id, &product_id).await;
+    assert_eq!(reserved, 2, "only the first draft holds stock");
+    let fetched: Value = serde_json::from_slice(
+        &oneshot(
+            &store,
+            "GET",
+            &format!("/v1/order-drafts/{second_id}"),
+            Some(&cookie),
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    assert_eq!(fetched["state"], "draft", "the second draft stays a draft");
+}
