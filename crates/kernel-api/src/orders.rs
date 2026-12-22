@@ -760,12 +760,29 @@ pub async fn authorize_order_route(
         return (StatusCode::OK, Json(OrderResponse::from(current))).into_response();
     }
 
+    let payment_ref = match crate::payment::plugin_payment_ref(
+        &state,
+        "authorize",
+        &current,
+        current.total_minor,
+        idem_key,
+    )
+    .await
+    {
+        Ok(Some(plugin_ref)) => plugin_ref,
+        Ok(None) => payment_ref.to_owned(),
+        Err(response) => {
+            let _ = tx.rollback().await;
+            return response;
+        }
+    };
+
     let updated = match tx
         .transition_order_state(OrderTransition {
             id,
             expected_state: "pending",
             next_state: "authorized",
-            payment_ref: Some(payment_ref),
+            payment_ref: Some(payment_ref.as_str()),
             fulfillment_ref: None,
             authorize_idempotency_key: idem_key,
             pay_idempotency_key: None,

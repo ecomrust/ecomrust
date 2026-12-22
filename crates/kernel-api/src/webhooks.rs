@@ -142,6 +142,13 @@ pub(crate) async fn disable_webhook_route(
     }
 }
 
+pub(crate) async fn require_hq_order_write(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<uuid::Uuid, Response> {
+    require_hq(state, headers, Permission::OrderWrite).await
+}
+
 async fn require_hq(
     state: &AppState,
     headers: &HeaderMap,

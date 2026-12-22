@@ -21,6 +21,7 @@ mod media;
 pub(crate) mod notify;
 mod openapi;
 mod orders;
+mod payment;
 mod plugins;
 mod promotions;
 mod session;
@@ -168,6 +169,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/webhooks/{id}/disable",
             post(webhooks::disable_webhook_route),
+        )
+        .route(
+            "/v1/payments/sandbox",
+            put(payment::put_sandbox_processor_route),
         )
         .route("/v1/plugins/seams", get(plugins::list_plugin_seams_route))
         .route("/v1/plugins/inspect", post(plugins::inspect_plugin_route))
