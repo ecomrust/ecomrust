@@ -1,0 +1,21 @@
+package ecomrust:plugin@0.1.0;
+
+/// Host-provided capabilities gated by explicit operator consent.
+interface host-capabilities {
+    /// Returns current host Unix timestamp in seconds if `clock` capability is granted.
+    now-unix-secs: func() -> result<u64, string>;
+
+    /// Emits a structured audit note if `emit_audit` capability is granted.
+    emit-audit-note: func(code: string, summary: string) -> result<_, string>;
+}
+
+/// Guest plugin entrypoint contract for `ecomrust.plugin.abi/v1`.
+world commerce-plugin {
+    import host-capabilities;
+
+    /// Returns the ABI major version supported by the guest module (must be 1).
+    export abi-version: func() -> u32;
+
+    /// Executes the plugin health/init hook inside the sandboxed store.
+    export init: func() -> result<_, string>;
+}

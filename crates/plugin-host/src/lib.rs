@@ -1,4 +1,8 @@
-//! Versioned plugin ABI, manifest inspection, capability consent, and default-deny sandbox.
+//! Versioned plugin ABI, manifest inspection, capability consent, and default-deny Wasm sandbox.
+
+#![forbid(unsafe_code)]
+
+mod wasm;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -8,8 +12,21 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub use wasm::{
+    DEFAULT_FUEL_BUDGET, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_TABLE_ELEMENTS, ExecutionLimits,
+};
+
 /// Current supported plugin ABI version.
 pub const ABI_VERSION: &str = "ecomrust.plugin.abi/v1";
+
+/// Maximum length for plugin identifiers and entrypoint names.
+const MAX_IDENT_LEN: usize = 64;
+
+/// Maximum length for human-readable plugin names.
+const MAX_NAME_LEN: usize = 128;
+
+/// Maximum length for plugin version strings.
+const MAX_VERSION_LEN: usize = 32;
 
 /// Seam kind a plugin implements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -116,7 +133,7 @@ pub struct PluginManifest {
     pub checksum_sha256: String,
     /// Capabilities requested by the plugin.
     pub requested_capabilities: Vec<Capability>,
-    /// Entrypoint symbol or module path.
+    /// Exported Wasm entrypoint function name (e.g. `init`).
     pub entrypoint: String,
 }
 
@@ -135,7 +152,7 @@ pub struct PluginInspection {
     pub abi_version: String,
     /// Verified SHA-256 hex digest.
     pub checksum_sha256: String,
-    /// Capabilities requested by the plugin.
+    /// Canonical deduplicated capabilities requested by the plugin.
     pub requested_capabilities: Vec<Capability>,
     /// Whether the artifact checksum matched the manifest.
     pub checksum_verified: bool,
@@ -143,6 +160,7 @@ pub struct PluginInspection {
 
 /// Explicit operator consent for a plugin installation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConsentGrant {
     /// Staff user ID who granted consent.
     pub consented_by: Uuid,
@@ -152,6 +170,7 @@ pub struct ConsentGrant {
 
 /// Errors produced during plugin inspection, installation, or sandbox enforcement.
 #[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PluginError {
     /// Manifest JSON is malformed or contains unknown fields/capabilities.
     #[error("invalid plugin manifest: {0}")]
@@ -159,6 +178,9 @@ pub enum PluginError {
     /// Manifest field failed validation.
     #[error("invalid plugin field: {0}")]
     InvalidField(&'static str),
+    /// Plugin artifact is not a valid WebAssembly module or fails ABI checks.
+    #[error("invalid plugin artifact: {0}")]
+    InvalidArtifact(String),
     /// Plugin ABI version does not match [`ABI_VERSION`].
     #[error("unsupported plugin abi version '{found}', expected '{expected}'")]
     AbiMismatch {
@@ -181,6 +203,18 @@ pub enum PluginError {
     /// A requested or invoked capability was not granted.
     #[error("capability '{0}' is denied by default without an explicit grant")]
     CapabilityDenied(Capability),
+    /// Sandboxed Wasm module exhausted its fuel budget.
+    #[error("plugin execution exceeded fuel budget")]
+    FuelExhausted,
+    /// Sandboxed Wasm module exceeded its linear memory or table limits.
+    #[error("plugin execution exceeded memory limits: {0}")]
+    MemoryLimitExceeded(String),
+    /// Sandboxed Wasm module exceeded its epoch timeout.
+    #[error("plugin execution timed out")]
+    TimeoutExceeded,
+    /// Other runtime execution error inside the Wasm sandbox.
+    #[error("plugin execution failed: {0}")]
+    ExecutionFailed(String),
 }
 
 /// Computes the lowercase hex SHA-256 digest of `bytes`.
@@ -195,12 +229,50 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Parses and validates a plugin manifest JSON string and verifies the artifact checksum.
+/// Constant-time equality check over equal-length byte slices.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_valid_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_IDENT_LEN
+        && !id.starts_with('.')
+        && !id.ends_with('.')
+        && !id.contains("..")
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+        })
+}
+
+fn is_valid_entrypoint(ep: &str) -> bool {
+    !ep.is_empty()
+        && ep.len() <= MAX_IDENT_LEN
+        && ep
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn is_valid_checksum_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Parses and validates a plugin manifest JSON string and verifies the Wasm artifact + checksum.
 ///
 /// # Errors
 ///
 /// Returns [`PluginError::InvalidManifest`], [`PluginError::InvalidField`],
-/// [`PluginError::AbiMismatch`], or [`PluginError::ChecksumMismatch`].
+/// [`PluginError::InvalidArtifact`], [`PluginError::AbiMismatch`], or
+/// [`PluginError::ChecksumMismatch`].
 pub fn inspect_plugin(
     manifest_json: &str,
     artifact_bytes: &[u8],
@@ -210,27 +282,32 @@ pub fn inspect_plugin(
     inspect_manifest(&manifest, artifact_bytes)
 }
 
-/// Validates a parsed [`PluginManifest`] against the host ABI and artifact bytes.
+/// Validates a parsed [`PluginManifest`] against the host ABI, Wasm binary format, and SHA-256 digest.
 ///
 /// # Errors
 ///
-/// Returns [`PluginError::InvalidField`], [`PluginError::AbiMismatch`], or
-/// [`PluginError::ChecksumMismatch`].
+/// Returns [`PluginError::InvalidField`], [`PluginError::InvalidArtifact`],
+/// [`PluginError::AbiMismatch`], or [`PluginError::ChecksumMismatch`].
 pub fn inspect_manifest(
     manifest: &PluginManifest,
     artifact_bytes: &[u8],
 ) -> Result<PluginInspection, PluginError> {
-    if manifest.id.trim().is_empty() {
+    if !is_valid_plugin_id(&manifest.id) {
         return Err(PluginError::InvalidField("id"));
     }
-    if manifest.name.trim().is_empty() {
+    let name = manifest.name.trim();
+    if name.is_empty() || name.len() > MAX_NAME_LEN {
         return Err(PluginError::InvalidField("name"));
     }
-    if manifest.version.trim().is_empty() {
+    let version = manifest.version.trim();
+    if version.is_empty() || version.len() > MAX_VERSION_LEN {
         return Err(PluginError::InvalidField("version"));
     }
-    if manifest.entrypoint.trim().is_empty() {
+    if !is_valid_entrypoint(&manifest.entrypoint) {
         return Err(PluginError::InvalidField("entrypoint"));
+    }
+    if !is_valid_checksum_hex(&manifest.checksum_sha256) {
+        return Err(PluginError::InvalidField("checksum_sha256"));
     }
     if manifest.abi_version != ABI_VERSION {
         return Err(PluginError::AbiMismatch {
@@ -238,21 +315,33 @@ pub fn inspect_manifest(
             expected: ABI_VERSION,
         });
     }
+
     let computed = sha256_hex(artifact_bytes);
-    if manifest.checksum_sha256 != computed {
+    if !ct_eq(manifest.checksum_sha256.as_bytes(), computed.as_bytes()) {
         return Err(PluginError::ChecksumMismatch {
             expected: manifest.checksum_sha256.clone(),
             computed,
         });
     }
+
+    wasm::validate_wasm_binary(artifact_bytes)?;
+
+    let dedup_caps: Vec<Capability> = manifest
+        .requested_capabilities
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
     Ok(PluginInspection {
         id: manifest.id.clone(),
-        name: manifest.name.clone(),
-        version: manifest.version.clone(),
+        name: name.to_string(),
+        version: version.to_string(),
         kind: manifest.kind,
         abi_version: manifest.abi_version.clone(),
         checksum_sha256: computed,
-        requested_capabilities: manifest.requested_capabilities.clone(),
+        requested_capabilities: dedup_caps,
         checksum_verified: true,
     })
 }
@@ -278,6 +367,12 @@ impl SandboxContext {
     #[must_use]
     pub fn plugin_id(&self) -> &str {
         &self.plugin_id
+    }
+
+    /// Returns the canonical deduplicated set of granted capabilities.
+    #[must_use]
+    pub fn granted_capabilities(&self) -> &BTreeSet<Capability> {
+        &self.granted
     }
 
     /// Checks whether `capability` is granted, failing closed if absent.
@@ -310,15 +405,43 @@ impl SandboxContext {
     pub fn guard_ambient_network(&self) -> Result<(), PluginError> {
         self.require(Capability::AmbientNetwork)
     }
+
+    /// Compiles and validates that `wasm_bytes` exports `entrypoint` and only imports
+    /// host functions explicitly granted in this sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::CapabilityDenied`] if the module imports an ungranted capability,
+    /// or [`PluginError::InvalidArtifact`] if the module is malformed or missing `entrypoint`.
+    pub fn validate_module(&self, wasm_bytes: &[u8], entrypoint: &str) -> Result<(), PluginError> {
+        wasm::validate_module_for_sandbox(wasm_bytes, entrypoint, &self.granted)
+    }
+
+    /// Instantiates and executes `entrypoint` inside a fuel- and memory-bounded Wasmtime store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::CapabilityDenied`], [`PluginError::InvalidArtifact`],
+    /// [`PluginError::FuelExhausted`], [`PluginError::MemoryLimitExceeded`],
+    /// [`PluginError::TimeoutExceeded`], or [`PluginError::ExecutionFailed`].
+    pub fn execute_entrypoint(
+        &self,
+        wasm_bytes: &[u8],
+        entrypoint: &str,
+        limits: ExecutionLimits,
+    ) -> Result<i32, PluginError> {
+        wasm::execute_module_entrypoint(wasm_bytes, entrypoint, &self.granted, limits)
+    }
 }
 
-/// Verifies inspection, explicit consent, and capability grants before creating a [`SandboxContext`].
+/// Verifies inspection, explicit consent, capability grants, and Wasm module linkability
+/// before returning a [`SandboxContext`].
 ///
 /// # Errors
 ///
 /// Returns [`PluginError::ConsentRequired`] if `consent` is `None`,
-/// [`PluginError::CapabilityDenied`] if any requested capability is not granted,
-/// or any inspection error from [`inspect_manifest`].
+/// [`PluginError::CapabilityDenied`] if any requested or imported capability is not granted,
+/// or any inspection/artifact error from [`inspect_manifest`] / [`SandboxContext::validate_module`].
 pub fn authorize_install(
     manifest: &PluginManifest,
     artifact_bytes: &[u8],
@@ -328,19 +451,30 @@ pub fn authorize_install(
     let Some(grant) = consent else {
         return Err(PluginError::ConsentRequired(manifest.id.clone()));
     };
-    for &cap in &manifest.requested_capabilities {
+    for &cap in &inspection.requested_capabilities {
         if !grant.granted.contains(&cap) {
             return Err(PluginError::CapabilityDenied(cap));
         }
     }
-    let granted: BTreeSet<Capability> = manifest.requested_capabilities.iter().copied().collect();
+    let granted: BTreeSet<Capability> = inspection.requested_capabilities.iter().copied().collect();
     let sandbox = SandboxContext::new(manifest.id.clone(), granted);
+    sandbox.validate_module(artifact_bytes, &manifest.entrypoint)?;
     Ok((inspection, sandbox))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn minimal_wasm() -> Vec<u8> {
+        wat::parse_str(
+            r#"(module
+                (func (export "init") (result i32)
+                    i32.const 42)
+            )"#,
+        )
+        .expect("valid wat")
+    }
 
     fn sample_manifest(bytes: &[u8], caps: Vec<Capability>) -> PluginManifest {
         PluginManifest {
@@ -351,50 +485,93 @@ mod tests {
             abi_version: ABI_VERSION.to_string(),
             checksum_sha256: sha256_hex(bytes),
             requested_capabilities: caps,
-            entrypoint: "manual_payment::init".to_string(),
+            entrypoint: "init".to_string(),
         }
     }
 
     #[test]
-    fn inspect_verifies_abi_and_checksum() {
-        let bytes = b"wasm-component-bytes";
-        let manifest = sample_manifest(bytes, vec![Capability::ReadOrder]);
+    fn inspect_verifies_abi_checksum_and_wasm_binary() {
+        let bytes = minimal_wasm();
+        let manifest = sample_manifest(&bytes, vec![Capability::ReadOrder, Capability::ReadOrder]);
         let json = serde_json::to_string(&manifest).unwrap();
 
-        let inspection = inspect_plugin(&json, bytes).unwrap();
+        let inspection = inspect_plugin(&json, &bytes).unwrap();
         assert_eq!(inspection.id, "ecomrust.payment.manual");
         assert_eq!(inspection.abi_version, ABI_VERSION);
         assert!(inspection.checksum_verified);
-        assert_eq!(inspection.requested_capabilities, vec![Capability::ReadOrder]);
+        assert_eq!(
+            inspection.requested_capabilities,
+            vec![Capability::ReadOrder]
+        );
     }
 
     #[test]
-    fn inspect_rejects_abi_mismatch_and_bad_checksum() {
-        let bytes = b"wasm-component-bytes";
-        let mut manifest = sample_manifest(bytes, vec![]);
+    fn inspect_rejects_abi_mismatch_bad_checksum_and_non_wasm() {
+        let bytes = minimal_wasm();
+        let mut manifest = sample_manifest(&bytes, vec![]);
         manifest.abi_version = "ecomrust.plugin.abi/v99".to_string();
         assert!(matches!(
-            inspect_manifest(&manifest, bytes),
+            inspect_manifest(&manifest, &bytes),
             Err(PluginError::AbiMismatch { .. })
         ));
 
-        let manifest = sample_manifest(bytes, vec![]);
+        let manifest = sample_manifest(&bytes, vec![]);
         assert!(matches!(
             inspect_manifest(&manifest, b"tampered"),
             Err(PluginError::ChecksumMismatch { .. })
         ));
+
+        let non_wasm = b"not-a-wasm-module";
+        let manifest = sample_manifest(non_wasm, vec![]);
+        assert!(matches!(
+            inspect_manifest(&manifest, non_wasm),
+            Err(PluginError::InvalidArtifact(_))
+        ));
+    }
+
+    #[test]
+    fn inspect_rejects_unknown_fields_unknown_capabilities_and_bad_ids() {
+        let bytes = minimal_wasm();
+        let checksum = sha256_hex(&bytes);
+        let unknown_field = format!(
+            r#"{{"id":"a","name":"A","version":"0.1.0","kind":"tax","abi_version":"{ABI_VERSION}","checksum_sha256":"{checksum}","requested_capabilities":[],"entrypoint":"init","extra":1}}"#
+        );
+        assert!(matches!(
+            inspect_plugin(&unknown_field, &bytes),
+            Err(PluginError::InvalidManifest(_))
+        ));
+
+        let unknown_cap = format!(
+            r#"{{"id":"a","name":"A","version":"0.1.0","kind":"tax","abi_version":"{ABI_VERSION}","checksum_sha256":"{checksum}","requested_capabilities":["root_shell"],"entrypoint":"init"}}"#
+        );
+        assert!(matches!(
+            inspect_plugin(&unknown_cap, &bytes),
+            Err(PluginError::InvalidManifest(_))
+        ));
+
+        let mut bad_id = sample_manifest(&bytes, vec![]);
+        bad_id.id = "../escape".to_string();
+        assert_eq!(
+            inspect_manifest(&bad_id, &bytes),
+            Err(PluginError::InvalidField("id"))
+        );
+
+        let mut bad_ep = sample_manifest(&bytes, vec![]);
+        bad_ep.entrypoint = "bad::entry".to_string();
+        assert_eq!(
+            inspect_manifest(&bad_ep, &bytes),
+            Err(PluginError::InvalidField("entrypoint"))
+        );
     }
 
     #[test]
     fn install_requires_consent_and_refuses_ungranted_sql_or_network() {
-        let bytes = b"wasm-component-bytes";
-        let manifest = sample_manifest(
-            bytes,
-            vec![Capability::RawSql, Capability::AmbientNetwork],
-        );
+        let bytes = minimal_wasm();
+        let manifest =
+            sample_manifest(&bytes, vec![Capability::RawSql, Capability::AmbientNetwork]);
 
         assert_eq!(
-            authorize_install(&manifest, bytes, None),
+            authorize_install(&manifest, &bytes, None),
             Err(PluginError::ConsentRequired(manifest.id.clone()))
         );
 
@@ -403,7 +580,7 @@ mod tests {
             granted: BTreeSet::from([Capability::ReadOrder]),
         };
         assert_eq!(
-            authorize_install(&manifest, bytes, Some(&partial)),
+            authorize_install(&manifest, &bytes, Some(&partial)),
             Err(PluginError::CapabilityDenied(Capability::RawSql))
         );
 
@@ -412,21 +589,21 @@ mod tests {
             granted: BTreeSet::from([Capability::RawSql]),
         };
         assert_eq!(
-            authorize_install(&manifest, bytes, Some(&sql_only)),
+            authorize_install(&manifest, &bytes, Some(&sql_only)),
             Err(PluginError::CapabilityDenied(Capability::AmbientNetwork))
         );
     }
 
     #[test]
-    fn sandbox_denies_raw_sql_and_ambient_network_by_default() {
-        let bytes = b"wasm-component-bytes";
-        let manifest = sample_manifest(bytes, vec![Capability::ReadOrder]);
+    fn sandbox_executes_valid_wasm_and_enforces_default_deny_imports() {
+        let bytes = minimal_wasm();
+        let manifest = sample_manifest(&bytes, vec![Capability::ReadOrder]);
         let consent = ConsentGrant {
             consented_by: Uuid::now_v7(),
             granted: BTreeSet::from([Capability::ReadOrder]),
         };
 
-        let (_, sandbox) = authorize_install(&manifest, bytes, Some(&consent)).unwrap();
+        let (_, sandbox) = authorize_install(&manifest, &bytes, Some(&consent)).unwrap();
         assert_eq!(sandbox.require(Capability::ReadOrder), Ok(()));
         assert_eq!(
             sandbox.guard_raw_sql(),
@@ -436,5 +613,68 @@ mod tests {
             sandbox.guard_ambient_network(),
             Err(PluginError::CapabilityDenied(Capability::AmbientNetwork))
         );
+        let rc = sandbox
+            .execute_entrypoint(&bytes, "init", ExecutionLimits::default())
+            .unwrap();
+        assert_eq!(rc, 42);
+
+        // Wasm module importing raw_sql is rejected without RawSql grant.
+        let sql_wasm = wat::parse_str(
+            r#"(module
+                (import "ecomrust" "raw_sql_ping" (func $ping (result i32)))
+                (func (export "init") (result i32)
+                    call $ping)
+            )"#,
+        )
+        .unwrap();
+        assert_eq!(
+            sandbox.validate_module(&sql_wasm, "init"),
+            Err(PluginError::CapabilityDenied(Capability::RawSql))
+        );
+    }
+
+    #[test]
+    fn sandbox_enforces_fuel_and_memory_limits() {
+        let sandbox = SandboxContext::new("ecomrust.test.limits", BTreeSet::new());
+
+        let infinite_loop = wat::parse_str(
+            r#"(module
+                (func (export "init") (result i32)
+                    (loop $l (br $l))
+                    i32.const 0)
+            )"#,
+        )
+        .unwrap();
+        let err = sandbox
+            .execute_entrypoint(
+                &infinite_loop,
+                "init",
+                ExecutionLimits {
+                    fuel: 1_000,
+                    ..ExecutionLimits::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err, PluginError::FuelExhausted);
+
+        let memory_hog = wat::parse_str(
+            r#"(module
+                (memory 512)
+                (func (export "init") (result i32)
+                    i32.const 0)
+            )"#,
+        )
+        .unwrap();
+        let err = sandbox
+            .execute_entrypoint(
+                &memory_hog,
+                "init",
+                ExecutionLimits {
+                    max_memory_bytes: 64 * 1024,
+                    ..ExecutionLimits::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, PluginError::MemoryLimitExceeded(_)));
     }
 }
