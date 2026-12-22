@@ -8,7 +8,11 @@ use tokio::net::TcpStream;
 
 /// Command-line interface for `ecomrust`.
 #[derive(Debug, Parser)]
-#[command(name = "ecomrust", version, about = "Authenticated CLI for the ecomrust commerce kernel")]
+#[command(
+    name = "ecomrust",
+    version,
+    about = "Authenticated CLI for the ecomrust commerce kernel"
+)]
 pub struct Cli {
     /// Kernel API host:port (for example `127.0.0.1:8080`).
     #[arg(long, env = "ECOMRUST_API_ADDR", default_value = "127.0.0.1:8080")]
@@ -85,8 +89,14 @@ pub async fn run(cli: Cli) -> Result<String> {
             Ok(out)
         }
         Commands::Products => {
-            let res =
-                send_request(&cli.addr, "GET", "/v1/products", cli.cookie.as_deref(), None).await?;
+            let res = send_request(
+                &cli.addr,
+                "GET",
+                "/v1/products",
+                cli.cookie.as_deref(),
+                None,
+            )
+            .await?;
             ensure_ok(&res)?;
             Ok(res.body)
         }

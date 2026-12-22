@@ -44,7 +44,11 @@ async fn headquarters(store: &storage_postgres::PgStore, permissions: &[&str]) -
 #[tokio::test]
 async fn catalog_and_atomic_reservations_prevent_oversell_and_support_release_and_commit() {
     let (store, _schema) = migrated_store().await;
-    let cookie = headquarters(&store, &["catalog.read", "catalog.write", "inventory.manage"]).await;
+    let cookie = headquarters(
+        &store,
+        &["catalog.read", "catalog.write", "inventory.manage"],
+    )
+    .await;
     let vendor_id = Uuid::now_v7();
 
     // 1. Create product
@@ -281,7 +285,11 @@ async fn stocked_product(
 #[tokio::test]
 async fn concurrent_reserves_for_the_last_unit_admit_exactly_one() {
     let (store, _schema) = migrated_store().await;
-    let cookie = headquarters(&store, &["catalog.read", "catalog.write", "inventory.manage"]).await;
+    let cookie = headquarters(
+        &store,
+        &["catalog.read", "catalog.write", "inventory.manage"],
+    )
+    .await;
     let (warehouse_id, product_id) = stocked_product(&store, &cookie, "SKU-LAST-UNIT", 1).await;
 
     let reserve = |key: &'static str| {
@@ -322,7 +330,11 @@ async fn concurrent_reserves_for_the_last_unit_admit_exactly_one() {
 #[tokio::test]
 async fn expired_reservations_return_stock_after_a_restart_sweep() {
     let (store, schema) = migrated_store().await;
-    let cookie = headquarters(&store, &["catalog.read", "catalog.write", "inventory.manage"]).await;
+    let cookie = headquarters(
+        &store,
+        &["catalog.read", "catalog.write", "inventory.manage"],
+    )
+    .await;
     let (warehouse_id, product_id) = stocked_product(&store, &cookie, "SKU-TTL", 2).await;
 
     let held = oneshot(
@@ -364,7 +376,10 @@ async fn expired_reservations_return_stock_after_a_restart_sweep() {
         ),
     )
     .await;
-    assert_eq!(blocked.status, 409, "held stock is unavailable before expiry");
+    assert_eq!(
+        blocked.status, 409,
+        "held stock is unavailable before expiry"
+    );
 
     // Reopen the store as a restarted process would, then sweep past the deadline.
     drop(store);
@@ -406,5 +421,8 @@ async fn expired_reservations_return_stock_after_a_restart_sweep() {
         ),
     )
     .await;
-    assert_eq!(again.status, 201, "stock is reservable again after the sweep");
+    assert_eq!(
+        again.status, 201,
+        "stock is reservable again after the sweep"
+    );
 }

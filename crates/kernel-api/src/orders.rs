@@ -7,11 +7,11 @@ use axum::response::{IntoResponse, Response};
 use kernel::{Permission, ResourceRef};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use time::{Duration as TimeDuration, OffsetDateTime};
 use storage_contract::{
     AuditEvent, CatalogInventoryPort, OrderOutboxPort, OrderRow, OutboxEventRow, ReserveOutcome,
     StockReservationRow, StoragePort, StorageTx,
 };
+use time::{Duration as TimeDuration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -136,7 +136,11 @@ pub(crate) async fn create_order_route(
     };
     let Some(product) = products.into_iter().find(|p| p.id == body.product_id) else {
         let _ = tx.rollback().await;
-        return error_response(StatusCode::NOT_FOUND, "product_not_found", "product not found");
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "product_not_found",
+            "product not found",
+        );
     };
 
     let res_req = StockReservationRow {
@@ -146,7 +150,8 @@ pub(crate) async fn create_order_route(
         quantity: body.quantity,
         status: "active".to_string(),
         idempotency_key: format!("order-res:{}", body.idempotency_key),
-        expires_at: OffsetDateTime::now_utc() + TimeDuration::seconds(ORDER_RESERVATION_TTL_SECONDS),
+        expires_at: OffsetDateTime::now_utc()
+            + TimeDuration::seconds(ORDER_RESERVATION_TTL_SECONDS),
     };
     let reserved = match tx.reserve_stock(&res_req).await {
         Ok(ReserveOutcome::Reserved(r)) => r,
@@ -231,8 +236,13 @@ pub(crate) async fn list_orders_route(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) =
-        require_permission(&state, &headers, Permission::OrderRead, ResourceRef::Headquarters).await
+    if let Err(resp) = require_permission(
+        &state,
+        &headers,
+        Permission::OrderRead,
+        ResourceRef::Headquarters,
+    )
+    .await
     {
         return resp;
     }
@@ -260,8 +270,13 @@ pub(crate) async fn get_order_route(
     headers: HeaderMap,
     Path(order_id): Path<Uuid>,
 ) -> Response {
-    if let Err(resp) =
-        require_permission(&state, &headers, Permission::OrderRead, ResourceRef::Headquarters).await
+    if let Err(resp) = require_permission(
+        &state,
+        &headers,
+        Permission::OrderRead,
+        ResourceRef::Headquarters,
+    )
+    .await
     {
         return resp;
     }
@@ -499,7 +514,11 @@ pub(crate) async fn cancel_order_route(
         }
     };
 
-    if tx.release_reservation(updated.reservation_id).await.is_err() {
+    if tx
+        .release_reservation(updated.reservation_id)
+        .await
+        .is_err()
+    {
         let _ = tx.rollback().await;
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -537,8 +556,13 @@ pub(crate) async fn list_outbox_route(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) =
-        require_permission(&state, &headers, Permission::AuditRead, ResourceRef::Headquarters).await
+    if let Err(resp) = require_permission(
+        &state,
+        &headers,
+        Permission::AuditRead,
+        ResourceRef::Headquarters,
+    )
+    .await
     {
         return resp;
     }
@@ -572,8 +596,13 @@ pub(crate) async fn list_audit_route(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) =
-        require_permission(&state, &headers, Permission::AuditRead, ResourceRef::Headquarters).await
+    if let Err(resp) = require_permission(
+        &state,
+        &headers,
+        Permission::AuditRead,
+        ResourceRef::Headquarters,
+    )
+    .await
     {
         return resp;
     }

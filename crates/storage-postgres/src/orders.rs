@@ -146,12 +146,11 @@ impl OrderOutboxPort for PgTx {
 
     async fn list_outbox_events(&mut self) -> Result<Vec<OutboxEventRow>, PersistError> {
         let tx = self.tx_mut()?;
-        let rows = sqlx::query(
-            "SELECT id, topic, payload FROM outbox_events ORDER BY created_at ASC",
-        )
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(crate::error_map::map_sqlx)?;
+        let rows =
+            sqlx::query("SELECT id, topic, payload FROM outbox_events ORDER BY created_at ASC")
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(crate::error_map::map_sqlx)?;
         Ok(rows
             .into_iter()
             .map(|r| OutboxEventRow {
@@ -162,7 +161,10 @@ impl OrderOutboxPort for PgTx {
             .collect())
     }
 
-    async fn list_audit_records(&mut self, limit: i64) -> Result<Vec<AuditRecordRow>, PersistError> {
+    async fn list_audit_records(
+        &mut self,
+        limit: i64,
+    ) -> Result<Vec<AuditRecordRow>, PersistError> {
         let tx = self.tx_mut()?;
         let rows = sqlx::query(
             "SELECT id, actor, action, subject \
