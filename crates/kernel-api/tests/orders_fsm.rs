@@ -4082,3 +4082,160 @@ async fn replay_rejects_staff_outside_the_stored_vendor_and_warehouse() {
         "fulfilled"
     );
 }
+
+#[tokio::test]
+async fn warehouse_fulfillment_response_omits_lines_outside_the_binding() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Warehouse Response Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-WR-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-WR-002", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-wh-response-1",
+        "place-wh-response-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+    let staff_a = warehouse_staff_cookie(
+        &store,
+        &cookie,
+        &warehouse_a,
+        &["order.write", "order.read"],
+    )
+    .await;
+
+    let denied_read = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/orders/{order_id}"),
+        Some(&staff_a),
+        None,
+    )
+    .await;
+    assert_eq!(
+        denied_read.status, 403,
+        "warehouse staff stay unable to read the vendor order"
+    );
+
+    let fulfill = post_fulfillments(
+        &store,
+        &staff_a,
+        &order_id,
+        "MANUAL-WH-RESPONSE",
+        json!([line_a]),
+        "wh-response-1",
+    )
+    .await;
+    assert_eq!(
+        fulfill.status, 200,
+        "warehouse staff fulfill their own line"
+    );
+    let body: Value = serde_json::from_slice(&fulfill.body).expect("warehouse fulfill json");
+    let lines = body["lines"].as_array().expect("fulfillment lines");
+    assert_eq!(
+        lines.len(),
+        1,
+        "warehouse fulfillment response must omit lines outside the binding"
+    );
+    assert_eq!(lines[0]["warehouse_id"], warehouse_a);
+    assert!(
+        lines.iter().all(|line| line["product_id"] != product_b),
+        "the other warehouse product must stay out of the fulfillment response"
+    );
+
+    let replay = post_fulfillments(
+        &store,
+        &staff_a,
+        &order_id,
+        "MANUAL-WH-RESPONSE",
+        json!([line_by_warehouse(&paid, &warehouse_a)["id"]
+            .as_str()
+            .expect("line a")]),
+        "wh-response-1",
+    )
+    .await;
+    assert_eq!(
+        replay.status, 200,
+        "warehouse staff must replay their own key"
+    );
+    let replayed: Value = serde_json::from_slice(&replay.body).expect("warehouse replay json");
+    assert_eq!(
+        replayed["lines"].as_array().expect("replay lines").len(),
+        1,
+        "warehouse replay must omit lines outside the binding"
+    );
+
+    let hq = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(hq["lines"].as_array().expect("hq lines").len(), 2);
+    assert_eq!(
+        line_by_warehouse(&hq, &warehouse_b)["fulfillment_state"],
+        "open"
+    );
+}
+
+#[tokio::test]
+async fn compatibility_fulfill_replay_returns_the_closed_lines() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Compat Replay Lines Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-CR-001", 8).await;
+    let (order_id, _paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-compat-replay-1",
+        "place-compat-replay-1",
+        json!([{"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1}]),
+    )
+    .await;
+
+    let body = json!({
+        "fulfillment_ref": "MANUAL-COMPAT-REPLAY",
+        "idempotency_key": "compat-replay-lines"
+    })
+    .to_string();
+    let first = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfill"),
+        Some(&cookie),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(first.status, 200, "compatibility fulfill must succeed");
+    let fulfilled: Value = serde_json::from_slice(&first.body).expect("compat json");
+    assert_eq!(
+        fulfilled["lines"][0]["fulfillment_state"], "fulfilled",
+        "first compatibility response includes the closed line"
+    );
+
+    let replay = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfill"),
+        Some(&cookie),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(replay.status, 200, "compatibility replay must succeed");
+    let replayed: Value = serde_json::from_slice(&replay.body).expect("compat replay json");
+    assert_eq!(replayed["state"], "fulfilled");
+    assert_eq!(
+        replayed["lines"][0]["fulfillment_state"], "fulfilled",
+        "compatibility replay must return the same line state as the first success"
+    );
+    assert_eq!(
+        replayed["lines"][0]["fulfillment_ref"],
+        "MANUAL-COMPAT-REPLAY"
+    );
+}

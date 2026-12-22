@@ -4,7 +4,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use kernel::{Permission, ResourceRef};
+use kernel::{Permission, ResourceRef, load_staff_scope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use storage_contract::{
@@ -20,6 +20,26 @@ use crate::catalog::{
     ORDER_RESERVATION_TTL_SECONDS, authenticate_session, authorize_fulfillment_warehouses,
     authorize_user, require_order_write,
 };
+
+/// Warehouse staff may fulfill a bound line and still cannot read the vendor order.
+/// Their fulfillment response includes only lines in their warehouse binding.
+async fn lines_for_fulfillment_response(
+    state: &AppState,
+    actor_id: Uuid,
+    vendor_id: Uuid,
+    lines: Vec<OrderLineRow>,
+) -> Result<Vec<OrderLineRow>, Response> {
+    let scope = load_staff_scope(state.store(), actor_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    if scope.headquarters || scope.vendor_ids.contains(&vendor_id) {
+        return Ok(lines);
+    }
+    Ok(lines
+        .into_iter()
+        .filter(|line| scope.warehouse_ids.contains(&line.warehouse_id))
+        .collect())
+}
 
 fn same_line_set(left: &[Uuid], right: &[Uuid]) -> bool {
     if left.len() != right.len() {
@@ -931,8 +951,26 @@ pub async fn fulfill_order_route(
     if let Some(key) = idem_key
         && current.fulfill_idempotency_key.as_deref() == Some(key)
     {
+        let visible = match lines_for_fulfillment_response(
+            &state,
+            actor_id,
+            current.vendor_id,
+            lines,
+        )
+        .await
+        {
+            Ok(lines) => lines,
+            Err(response) => {
+                let _ = tx.rollback().await;
+                return response;
+            }
+        };
         let _ = tx.commit().await;
-        return (StatusCode::OK, Json(OrderResponse::from(current))).into_response();
+        return (
+            StatusCode::OK,
+            Json(OrderResponse::from(current).with_lines(visible)),
+        )
+            .into_response();
     }
     if current.state != "paid" {
         let _ = tx.rollback().await;
@@ -983,13 +1021,23 @@ pub async fn fulfill_order_route(
         }
     };
 
+    let visible =
+        match lines_for_fulfillment_response(&state, actor_id, updated.vendor_id, updated_lines)
+            .await
+        {
+            Ok(lines) => lines,
+            Err(response) => {
+                let _ = tx.rollback().await;
+                return response;
+            }
+        };
     if let Err(e) = tx.commit().await {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
     tracing::info!(order_id = %updated.id, "order fulfilled");
     (
         StatusCode::OK,
-        Json(OrderResponse::from(updated).with_lines(updated_lines)),
+        Json(OrderResponse::from(updated).with_lines(visible)),
     )
         .into_response()
 }
@@ -1081,12 +1129,22 @@ pub async fn fulfill_lines_route(
                     "idempotency key was used with a different line set",
                 );
             }
+            let visible =
+                match lines_for_fulfillment_response(&state, actor_id, current.vendor_id, lines)
+                    .await
+                {
+                    Ok(lines) => lines,
+                    Err(response) => {
+                        let _ = tx.rollback().await;
+                        return response;
+                    }
+                };
             if let Err(e) = tx.rollback().await {
                 return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
             }
             return (
                 StatusCode::OK,
-                Json(OrderResponse::from(current).with_lines(lines)),
+                Json(OrderResponse::from(current).with_lines(visible)),
             )
                 .into_response();
         }
@@ -1205,13 +1263,27 @@ pub async fn fulfill_lines_route(
             return response;
         }
     };
+    let visible = match lines_for_fulfillment_response(
+        &state,
+        actor_id,
+        order.vendor_id,
+        updated_lines,
+    )
+    .await
+    {
+        Ok(lines) => lines,
+        Err(response) => {
+            let _ = tx.rollback().await;
+            return response;
+        }
+    };
     if let Err(e) = tx.commit().await {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
     tracing::info!(order_id = %order.id, line_count = req.line_ids.len(), "order lines fulfilled");
     (
         StatusCode::OK,
-        Json(OrderResponse::from(order).with_lines(updated_lines)),
+        Json(OrderResponse::from(order).with_lines(visible)),
     )
         .into_response()
 }

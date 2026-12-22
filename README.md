@@ -14,7 +14,7 @@ Order totals use `total = subtotal + tax + shipping - discount` in minor units. 
 
 ## Split fulfillment
 
-Staff with `order.write` fulfill selected lines with `POST /v1/orders/{id}/fulfillments`. The body requires `fulfillment_ref`, `line_ids`, and `idempotency_key`. Warehouse staff may fulfill only lines in their warehouse binding. Replaying a fulfillment key returns the order only when the caller may fulfill those lines. The order stays paid while any line is open. POST /v1/orders/{id}/fulfill still closes every still-open line. Fulfillment does not move stock. Order reads include each line's `fulfillment_state`, `fulfillment_ref`, and `fulfilled_at`.
+Staff with `order.write` fulfill selected lines with `POST /v1/orders/{id}/fulfillments`. The body requires `fulfillment_ref`, `line_ids`, and `idempotency_key`. Warehouse staff may fulfill only lines in their warehouse binding. A warehouse fulfillment response includes only lines in that binding. Replaying a fulfillment key returns the order only when the caller may fulfill those lines. The order stays paid while any line is open. POST /v1/orders/{id}/fulfill still closes every still-open line. Fulfillment does not move stock. Order reads include each line's `fulfillment_state`, `fulfillment_ref`, and `fulfilled_at`.
 
 ```
 assets/brand/ecomrust-svg-black-logo.svg
