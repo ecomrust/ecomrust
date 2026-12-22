@@ -7,6 +7,9 @@
 
 use std::future::Future;
 
+use time::OffsetDateTime;
+use uuid::Uuid;
+
 use crate::error::PersistError;
 
 /// Append-only audit event written in the same transaction as a mutation.
@@ -68,4 +71,191 @@ pub trait StoragePort: Send + Sync {
 
     /// Begin a new transaction.
     fn begin(&self) -> impl Future<Output = Result<Self::Tx, PersistError>> + Send;
+}
+
+/// Whether a staff account may hold a live session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserStatus {
+    /// The account may authenticate.
+    Active,
+    /// The account must not authenticate.
+    Disabled,
+}
+
+impl UserStatus {
+    /// Returns the status text stored in `users.status`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+/// Staff account loaded by email.
+///
+/// `password_phc` is an Argon2id PHC string. It is not a role or a permission.
+pub struct StaffUser {
+    /// Primary key.
+    pub id: Uuid,
+    /// Stored email address.
+    pub email: String,
+    /// Password hash in PHC form.
+    pub password_phc: String,
+    /// Active or disabled.
+    pub status: UserStatus,
+}
+
+impl std::fmt::Debug for StaffUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaffUser")
+            .field("id", &self.id)
+            .field("email", &self.email)
+            .field("password_phc", &"[redacted]")
+            .field("status", &self.status)
+            .finish()
+    }
+}
+
+/// Staff identity, sessions, roles, and scope on an open transaction.
+///
+/// This is a sibling of [`StorageTx`]. Metadata and audit stay on that trait.
+/// A password check does not grant a role. [`IdentityPort::list_permission_keys`]
+/// only reads source rows.
+pub trait IdentityPort: Send {
+    /// Inserts a staff user.
+    ///
+    /// A duplicate email, compared case-insensitively, is [`PersistError::Conflict`].
+    fn insert_user(
+        &mut self,
+        id: Uuid,
+        email: &str,
+        password_phc: &str,
+        status: UserStatus,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Sets `status` for an existing user.
+    fn set_user_status(
+        &mut self,
+        id: Uuid,
+        status: UserStatus,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Loads a user by email, ignoring case.
+    fn find_user_by_email(
+        &mut self,
+        email: &str,
+    ) -> impl Future<Output = Result<Option<StaffUser>, PersistError>> + Send;
+
+    /// Stores a session keyed by the SHA-256 digest of `raw_token`.
+    ///
+    /// The raw token is not written. The session row does not store permission keys.
+    fn insert_session(
+        &mut self,
+        id: Uuid,
+        raw_token: &[u8],
+        user_id: Uuid,
+        expires_at: OffsetDateTime,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Marks a session revoked.
+    fn revoke_session(&mut self, id: Uuid)
+    -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Returns the user id for a live session digest.
+    ///
+    /// The row counts only when it is unrevoked, unexpired, and the user is active.
+    fn load_session_by_token_hash(
+        &mut self,
+        token_hash: &[u8],
+    ) -> impl Future<Output = Result<Option<Uuid>, PersistError>> + Send;
+
+    /// Reads permission keys attached to the user's roles.
+    ///
+    /// The list is source data. It is not an allow or deny decision.
+    fn list_permission_keys(
+        &mut self,
+        user_id: Uuid,
+    ) -> impl Future<Output = Result<Vec<String>, PersistError>> + Send;
+
+    /// Inserts a named role. The name is unique.
+    fn insert_role(
+        &mut self,
+        id: Uuid,
+        name: &str,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Attaches one permission key to a role.
+    fn insert_role_permission(
+        &mut self,
+        role_id: Uuid,
+        permission_key: &str,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Assigns a role to a user.
+    fn assign_user_role(
+        &mut self,
+        user_id: Uuid,
+        role_id: Uuid,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Grants headquarters scope to a user.
+    fn bind_hq(&mut self, user_id: Uuid) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Binds a user to one vendor.
+    fn bind_vendor(
+        &mut self,
+        user_id: Uuid,
+        vendor_id: Uuid,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Binds a user to one warehouse.
+    fn bind_warehouse(
+        &mut self,
+        user_id: Uuid,
+        warehouse_id: Uuid,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Inserts a brand.
+    fn insert_brand(
+        &mut self,
+        id: Uuid,
+        name: &str,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Inserts a vendor under a brand.
+    fn insert_vendor(
+        &mut self,
+        id: Uuid,
+        brand_id: Uuid,
+        name: &str,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Inserts a vendor group under a vendor.
+    fn insert_vendor_group(
+        &mut self,
+        id: Uuid,
+        vendor_id: Uuid,
+        name: &str,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Inserts a warehouse under a vendor.
+    fn insert_warehouse(
+        &mut self,
+        id: Uuid,
+        vendor_id: Uuid,
+        name: &str,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Inserts an active user and that user's vendor binding.
+    ///
+    /// Both writes use this transaction. A password proof is not read.
+    fn insert_employee_user(
+        &mut self,
+        id: Uuid,
+        email: &str,
+        password_phc: &str,
+        vendor_id: Uuid,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
 }

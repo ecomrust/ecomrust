@@ -22,7 +22,7 @@ impl PgTx {
         Self { inner: Some(tx) }
     }
 
-    fn tx_mut(&mut self) -> Result<&mut Transaction<'static, Postgres>, PersistError> {
+    pub(crate) fn tx_mut(&mut self) -> Result<&mut Transaction<'static, Postgres>, PersistError> {
         self.inner.as_mut().ok_or(PersistError::TransactionClosed)
     }
 }

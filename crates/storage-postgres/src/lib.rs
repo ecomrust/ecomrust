@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod error_map;
+mod identity;
 mod pool;
 mod tx;
 

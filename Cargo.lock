@@ -1592,8 +1592,10 @@ version = "0.1.0"
 dependencies = [
  "storage-postgres",
  "thiserror",
+ "time",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1601,6 +1603,7 @@ name = "storage-postgres"
 version = "0.1.0"
 dependencies = [
  "secrecy",
+ "sha2",
  "sqlx",
  "storage-contract",
  "time",
