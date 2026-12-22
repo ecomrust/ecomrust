@@ -55,6 +55,7 @@ async fn openapi_spec_is_valid_3_1_and_lists_all_mounted_paths() {
         "/v1/orders/{id}/capture",
         "/v1/orders/{id}/pay",
         "/v1/orders/{id}/fulfill",
+        "/v1/orders/{id}/fulfillments",
         "/v1/orders/{id}/cancel",
         "/v1/order-drafts",
         "/v1/order-drafts/{id}",
@@ -78,4 +79,17 @@ async fn openapi_spec_is_valid_3_1_and_lists_all_mounted_paths() {
             "OpenAPI spec must document mounted route {path}"
         );
     }
+
+    let fulfill_summary = doc["paths"]["/v1/orders/{id}/fulfill"]["post"]["summary"]
+        .as_str()
+        .expect("published compatibility fulfill summary");
+    assert!(
+        !fulfill_summary.contains("commit reservation"),
+        "published compatibility fulfill summary must not claim a stock commit: {fulfill_summary}"
+    );
+    assert!(
+        fulfill_summary.contains("paid order is fulfilled")
+            && fulfill_summary.contains("every still-open line is closed"),
+        "published compatibility fulfill summary must say the paid order is fulfilled and every still-open line is closed: {fulfill_summary}"
+    );
 }

@@ -100,9 +100,6 @@ async fn openapi_spec() -> Json<Value> {
             "/v1/orders/{id}/pay": {
                 "post": { "summary": "Record manual payment (pending|authorized -> paid)" }
             },
-            "/v1/orders/{id}/fulfill": {
-                "post": { "summary": "Fulfill paid order and commit reservation (paid -> fulfilled)" }
-            },
             "/v1/orders/{id}/cancel": {
                 "post": { "summary": "Cancel order and release reservation (pending|authorized -> cancelled)" }
             },
@@ -137,6 +134,7 @@ async fn openapi_spec() -> Json<Value> {
             product_media_paths(),
             order_draft_paths(),
             promotion_paths(),
+            fulfillment_paths(),
         ] {
             if let Value::Object(map) = extra {
                 paths.extend(map);
@@ -162,6 +160,19 @@ fn order_draft_paths() -> Value {
             },
             "/v1/order-drafts/{id}/cancel": {
                 "post": { "summary": "Cancel a draft (draft -> cancelled). Draft lines hold no stock, so nothing is released. Returns 409 if the order is not a draft." }
+            }
+    })
+}
+
+/// Fulfillment paths. Built apart from the main document so the `json!` macro
+/// stays within its recursion limit.
+fn fulfillment_paths() -> Value {
+    json!({
+            "/v1/orders/{id}/fulfill": {
+                "post": { "summary": "Fulfill paid order: the paid order is fulfilled and every still-open line is closed" }
+            },
+            "/v1/orders/{id}/fulfillments": {
+                "post": { "summary": "Fulfill the named order lines on a paid order. Body requires fulfillment_ref, line_ids, and idempotency_key. Requires order.write; warehouse staff may fulfill only lines in their warehouse binding." }
             }
     })
 }
