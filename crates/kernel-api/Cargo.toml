@@ -28,6 +28,7 @@ cookie.workspace = true
 kernel.workspace = true
 plugin-host.workspace = true
 storage-contract.workspace = true
+time.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

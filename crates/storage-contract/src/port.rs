@@ -432,10 +432,12 @@ pub struct StockReservationRow {
     pub product_id: Uuid,
     /// Reserved quantity.
     pub quantity: i64,
-    /// Reservation status (`active`, `released`, `committed`).
+    /// Reservation status (`active`, `released`, `committed`, `expired`).
     pub status: String,
     /// Caller idempotency key.
     pub idempotency_key: String,
+    /// Instant after which an active reservation is released by the expiry sweep.
+    pub expires_at: OffsetDateTime,
 }
 
 /// Outcome of an atomic stock reservation attempt.
@@ -509,6 +511,13 @@ pub trait CatalogInventoryPort {
         &mut self,
         reservation_id: Uuid,
     ) -> impl Future<Output = Result<Option<StockReservationRow>, PersistError>> + Send;
+
+    /// Marks every active reservation whose deadline is at or before `now` as
+    /// `expired` and returns its units to available stock. Returns the expired rows.
+    fn expire_stale_reservations(
+        &mut self,
+        now: OffsetDateTime,
+    ) -> impl Future<Output = Result<Vec<StockReservationRow>, PersistError>> + Send;
 }
 
 /// Persisted commerce order row.

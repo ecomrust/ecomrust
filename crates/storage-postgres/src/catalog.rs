@@ -3,6 +3,7 @@ use storage_contract::{
     CatalogInventoryPort, InventoryLevelRow, PersistError, ProductRow, ReserveOutcome,
     StockReservationRow, WarehouseRow,
 };
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::error_map::map_sqlx;
@@ -128,7 +129,7 @@ impl CatalogInventoryPort for PgTx {
         let tx = self.tx_mut()?;
 
         if let Some(existing) = sqlx::query(
-            "SELECT id, warehouse_id, product_id, quantity, status, idempotency_key \
+            "SELECT id, warehouse_id, product_id, quantity, status, idempotency_key, expires_at \
              FROM stock_reservations WHERE idempotency_key = $1",
         )
         .bind(&reservation.idempotency_key)
@@ -156,14 +157,15 @@ impl CatalogInventoryPort for PgTx {
         }
 
         sqlx::query(
-            "INSERT INTO stock_reservations (id, warehouse_id, product_id, quantity, status, idempotency_key) \
-             VALUES ($1, $2, $3, $4, 'active', $5)",
+            "INSERT INTO stock_reservations (id, warehouse_id, product_id, quantity, status, idempotency_key, expires_at) \
+             VALUES ($1, $2, $3, $4, 'active', $5, $6)",
         )
         .bind(reservation.id)
         .bind(reservation.warehouse_id)
         .bind(reservation.product_id)
         .bind(reservation.quantity)
         .bind(&reservation.idempotency_key)
+        .bind(reservation.expires_at)
         .execute(&mut **tx)
         .await
         .map_err(map_sqlx)?;
@@ -181,7 +183,7 @@ impl CatalogInventoryPort for PgTx {
         let row = sqlx::query(
             "UPDATE stock_reservations SET status = 'released' \
              WHERE id = $1 AND status = 'active' \
-             RETURNING id, warehouse_id, product_id, quantity, status, idempotency_key",
+             RETURNING id, warehouse_id, product_id, quantity, status, idempotency_key, expires_at",
         )
         .bind(reservation_id)
         .fetch_optional(&mut **tx)
@@ -206,6 +208,44 @@ impl CatalogInventoryPort for PgTx {
         Ok(Some(res))
     }
 
+    async fn expire_stale_reservations(
+        &mut self,
+        now: OffsetDateTime,
+    ) -> Result<Vec<StockReservationRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let rows = sqlx::query(
+            "UPDATE stock_reservations SET status = 'expired' \
+             WHERE id IN ( \
+                 SELECT id FROM stock_reservations \
+                 WHERE status = 'active' AND expires_at <= $1 \
+                 FOR UPDATE SKIP LOCKED \
+             ) \
+             RETURNING id, warehouse_id, product_id, quantity, status, idempotency_key, expires_at",
+        )
+        .bind(now)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        let mut expired = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let res = decode_reservation(row);
+            sqlx::query(
+                "UPDATE inventory_levels \
+                 SET reserved = reserved - $3, updated_at = now() \
+                 WHERE warehouse_id = $1 AND product_id = $2",
+            )
+            .bind(res.warehouse_id)
+            .bind(res.product_id)
+            .bind(res.quantity)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_sqlx)?;
+            expired.push(res);
+        }
+        Ok(expired)
+    }
+
     async fn commit_reservation(
         &mut self,
         reservation_id: Uuid,
@@ -214,7 +254,7 @@ impl CatalogInventoryPort for PgTx {
         let row = sqlx::query(
             "UPDATE stock_reservations SET status = 'committed' \
              WHERE id = $1 AND status = 'active' \
-             RETURNING id, warehouse_id, product_id, quantity, status, idempotency_key",
+             RETURNING id, warehouse_id, product_id, quantity, status, idempotency_key, expires_at",
         )
         .bind(reservation_id)
         .fetch_optional(&mut **tx)
@@ -278,5 +318,6 @@ fn decode_reservation(row: &sqlx::postgres::PgRow) -> StockReservationRow {
         quantity: row.get("quantity"),
         status: row.get("status"),
         idempotency_key: row.get("idempotency_key"),
+        expires_at: row.get("expires_at"),
     }
 }

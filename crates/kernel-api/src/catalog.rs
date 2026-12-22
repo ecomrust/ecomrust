@@ -10,10 +10,18 @@ use kernel::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use storage_contract::{
-    AuditEvent, CatalogInventoryPort, InventoryLevelRow, ProductRow, ReserveOutcome,
+    AuditEvent, CatalogInventoryPort, InventoryLevelRow, PersistError, ProductRow, ReserveOutcome,
     StockReservationRow, StoragePort, StorageTx, WarehouseRow,
 };
+use time::{Duration as TimeDuration, OffsetDateTime};
 use uuid::Uuid;
+
+/// Lifetime of a stock reservation when the caller does not pick one.
+pub const DEFAULT_RESERVATION_TTL_SECONDS: i64 = 900;
+/// Longest lifetime a caller may request for a stock reservation.
+pub const MAX_RESERVATION_TTL_SECONDS: i64 = 86_400;
+/// Lifetime of the stock reservation that backs an order until it is paid.
+pub(crate) const ORDER_RESERVATION_TTL_SECONDS: i64 = 86_400;
 
 use crate::AppState;
 use crate::session::token_from_headers;
@@ -110,6 +118,8 @@ pub(crate) struct ReserveStockRequest {
     product_id: Uuid,
     quantity: i64,
     idempotency_key: String,
+    #[serde(default)]
+    ttl_seconds: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -120,6 +130,7 @@ pub(crate) struct ReservationView {
     quantity: i64,
     status: String,
     idempotency_key: String,
+    expires_at_unix: i64,
 }
 
 impl From<StockReservationRow> for ReservationView {
@@ -131,6 +142,7 @@ impl From<StockReservationRow> for ReservationView {
             quantity: r.quantity,
             status: r.status,
             idempotency_key: r.idempotency_key,
+            expires_at_unix: r.expires_at.unix_timestamp(),
         }
     }
 }
@@ -405,7 +417,11 @@ pub(crate) async fn reserve_stock_route(
     headers: HeaderMap,
     Json(body): Json<ReserveStockRequest>,
 ) -> Response {
-    if body.quantity <= 0 || body.idempotency_key.trim().is_empty() {
+    let ttl_seconds = body.ttl_seconds.unwrap_or(DEFAULT_RESERVATION_TTL_SECONDS);
+    if body.quantity <= 0
+        || body.idempotency_key.trim().is_empty()
+        || !(1..=MAX_RESERVATION_TTL_SECONDS).contains(&ttl_seconds)
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "invalid reservation request" })),
@@ -431,6 +447,7 @@ pub(crate) async fn reserve_stock_route(
         quantity: body.quantity,
         status: "active".to_string(),
         idempotency_key: body.idempotency_key.trim().to_string(),
+        expires_at: OffsetDateTime::now_utc() + TimeDuration::seconds(ttl_seconds),
     };
 
     let mut tx = match state.store().begin().await {
@@ -598,5 +615,65 @@ pub(crate) async fn require_permission(
         Ok(()) => Ok(user.user_id),
         Err(KernelError::Denied) => Err(StatusCode::FORBIDDEN.into_response()),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    }
+}
+
+/// Releases every active reservation whose deadline has passed, in one transaction.
+///
+/// Each released reservation writes an `inventory.reservation_expired` audit row
+/// with the system actor. Returns how many reservations were expired.
+///
+/// # Errors
+///
+/// Returns [`PersistError`] when the transaction cannot be started, written, or committed.
+pub async fn sweep_expired_reservations<S>(
+    store: &S,
+    now: OffsetDateTime,
+) -> Result<usize, PersistError>
+where
+    S: StoragePort,
+    S::Tx: CatalogInventoryPort,
+{
+    let mut tx = store.begin().await?;
+    let expired = match tx.expire_stale_reservations(now).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+    };
+    for row in &expired {
+        let subject = format!("reservation:{}", row.id);
+        let payload = serde_json::to_vec(&json!({
+            "warehouse_id": row.warehouse_id,
+            "product_id": row.product_id,
+            "quantity": row.quantity,
+        }))
+        .ok();
+        let audit = AuditEvent {
+            actor: "system:reservation-sweeper",
+            action: "inventory.reservation_expired",
+            subject: Some(&subject),
+            payload: payload.as_deref(),
+        };
+        if let Err(err) = tx.insert_audit(&audit).await {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+    }
+    tx.commit().await?;
+    Ok(expired.len())
+}
+
+/// Runs [`sweep_expired_reservations`] on a fixed interval until the process exits.
+pub(crate) async fn run_reservation_sweeper(store: storage_postgres::PgStore) {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+    loop {
+        ticker.tick().await;
+        match sweep_expired_reservations(&store, OffsetDateTime::now_utc()).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(expired = n, "expired stale stock reservations"),
+            Err(err) => tracing::warn!(error = %err, "reservation expiry sweep failed"),
+        }
     }
 }

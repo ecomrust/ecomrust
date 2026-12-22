@@ -10,6 +10,10 @@
 
 mod admin;
 mod catalog;
+
+pub use catalog::{
+    DEFAULT_RESERVATION_TTL_SECONDS, MAX_RESERVATION_TTL_SECONDS, sweep_expired_reservations,
+};
 mod config;
 mod health;
 mod openapi;
@@ -110,6 +114,7 @@ pub async fn build_app(config: &Config) -> Result<Router, anyhow::Error> {
     let store = PgStore::connect(config.database_url())
         .await
         .map_err(|e| anyhow::anyhow!("store connect failed: {e}"))?;
+    tokio::spawn(catalog::run_reservation_sweeper(store.clone()));
     Ok(router(
         AppState::new(store)
             .with_secure_session_cookie(config.session_cookie_secure())

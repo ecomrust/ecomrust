@@ -4,6 +4,8 @@ mod common;
 
 use common::{migrated_store, oneshot, oneshot_bootstrap, session_cookie};
 use serde_json::{Value, json};
+use storage_postgres::PgStore;
+use time::{Duration as TimeDuration, OffsetDateTime};
 use uuid::Uuid;
 
 const PASSWORD: &str = "correct-horse-battery-staple";
@@ -210,4 +212,199 @@ async fn catalog_and_atomic_reservations_prevent_oversell_and_support_release_an
     assert_eq!(final_body["on_hand"], 1);
     assert_eq!(final_body["reserved"], 0);
     assert_eq!(final_body["available"], 1);
+}
+
+/// Creates a product and warehouse, sets on-hand to `on_hand`, and returns their ids.
+async fn stocked_product(
+    store: &PgStore,
+    cookie: &str,
+    sku: &str,
+    on_hand: i64,
+) -> (String, String) {
+    let vendor_id = Uuid::now_v7();
+    let prod = oneshot(
+        store,
+        "POST",
+        "/v1/products",
+        Some(cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "sku": sku,
+                "title": "Stocked item",
+                "currency": "USD",
+                "price_minor": 1000
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(prod.status, 201);
+    let product_id = serde_json::from_slice::<Value>(&prod.body).expect("json")["id"]
+        .as_str()
+        .expect("product id")
+        .to_string();
+
+    let wh = oneshot(
+        store,
+        "POST",
+        "/v1/catalog/warehouses",
+        Some(cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "code": format!("WH-{}", Uuid::now_v7().simple()),
+                "name": "Race warehouse"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(wh.status, 201);
+    let warehouse_id = serde_json::from_slice::<Value>(&wh.body).expect("json")["id"]
+        .as_str()
+        .expect("warehouse id")
+        .to_string();
+
+    let inv = oneshot(
+        store,
+        "PUT",
+        &format!("/v1/inventory/{warehouse_id}/{product_id}"),
+        Some(cookie),
+        Some(&json!({ "on_hand": on_hand }).to_string()),
+    )
+    .await;
+    assert_eq!(inv.status, 200);
+    (warehouse_id, product_id)
+}
+
+#[tokio::test]
+async fn concurrent_reserves_for_the_last_unit_admit_exactly_one() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["catalog.read", "catalog.write", "inventory.manage"]).await;
+    let (warehouse_id, product_id) = stocked_product(&store, &cookie, "SKU-LAST-UNIT", 1).await;
+
+    let reserve = |key: &'static str| {
+        let body = json!({
+            "warehouse_id": warehouse_id,
+            "product_id": product_id,
+            "quantity": 1,
+            "idempotency_key": key
+        })
+        .to_string();
+        let store = &store;
+        let cookie = cookie.as_str();
+        async move { oneshot(store, "POST", "/v1/reservations", Some(cookie), Some(&body)).await }
+    };
+
+    let (first, second) = tokio::join!(reserve("race-a"), reserve("race-b"));
+    let mut statuses = [first.status, second.status];
+    statuses.sort_unstable();
+    assert_eq!(
+        statuses,
+        [201, 409],
+        "exactly one reservation may win the last unit"
+    );
+
+    let level = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/inventory/{warehouse_id}/{product_id}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    let level: Value = serde_json::from_slice(&level.body).expect("json");
+    assert_eq!(level["reserved"], 1);
+    assert_eq!(level["available"], 0);
+}
+
+#[tokio::test]
+async fn expired_reservations_return_stock_after_a_restart_sweep() {
+    let (store, schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["catalog.read", "catalog.write", "inventory.manage"]).await;
+    let (warehouse_id, product_id) = stocked_product(&store, &cookie, "SKU-TTL", 2).await;
+
+    let held = oneshot(
+        &store,
+        "POST",
+        "/v1/reservations",
+        Some(&cookie),
+        Some(
+            &json!({
+                "warehouse_id": warehouse_id,
+                "product_id": product_id,
+                "quantity": 2,
+                "idempotency_key": "ttl-hold",
+                "ttl_seconds": 60
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(held.status, 201);
+    let held_body: Value = serde_json::from_slice(&held.body).expect("json");
+    let expires_at = held_body["expires_at_unix"].as_i64().expect("expiry");
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    assert!((now + 50..=now + 70).contains(&expires_at), "ttl honored");
+
+    let blocked = oneshot(
+        &store,
+        "POST",
+        "/v1/reservations",
+        Some(&cookie),
+        Some(
+            &json!({
+                "warehouse_id": warehouse_id,
+                "product_id": product_id,
+                "quantity": 1,
+                "idempotency_key": "ttl-blocked"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(blocked.status, 409, "held stock is unavailable before expiry");
+
+    // Reopen the store as a restarted process would, then sweep past the deadline.
+    drop(store);
+    let url = common::require_database_url();
+    let reopened = PgStore::connect_with_schema(&url, schema.name())
+        .await
+        .expect("reopen store");
+    let later = OffsetDateTime::now_utc() + TimeDuration::seconds(120);
+    let expired = kernel_api::sweep_expired_reservations(&reopened, later)
+        .await
+        .expect("sweep");
+    assert_eq!(expired, 1);
+
+    let level = oneshot(
+        &reopened,
+        "GET",
+        &format!("/v1/inventory/{warehouse_id}/{product_id}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    let level: Value = serde_json::from_slice(&level.body).expect("json");
+    assert_eq!(level["reserved"], 0);
+    assert_eq!(level["available"], 2);
+
+    let again = oneshot(
+        &reopened,
+        "POST",
+        "/v1/reservations",
+        Some(&cookie),
+        Some(
+            &json!({
+                "warehouse_id": warehouse_id,
+                "product_id": product_id,
+                "quantity": 2,
+                "idempotency_key": "ttl-after"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(again.status, 201, "stock is reservable again after the sweep");
 }

@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use kernel::{Permission, ResourceRef};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use time::{Duration as TimeDuration, OffsetDateTime};
 use storage_contract::{
     AuditEvent, CatalogInventoryPort, OrderOutboxPort, OrderRow, OutboxEventRow, ReserveOutcome,
     StockReservationRow, StoragePort, StorageTx,
@@ -14,7 +15,7 @@ use storage_contract::{
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::catalog::require_permission;
+use crate::catalog::{ORDER_RESERVATION_TTL_SECONDS, require_permission};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CreateOrderRequest {
@@ -145,6 +146,7 @@ pub(crate) async fn create_order_route(
         quantity: body.quantity,
         status: "active".to_string(),
         idempotency_key: format!("order-res:{}", body.idempotency_key),
+        expires_at: OffsetDateTime::now_utc() + TimeDuration::seconds(ORDER_RESERVATION_TTL_SECONDS),
     };
     let reserved = match tx.reserve_stock(&res_req).await {
         Ok(ReserveOutcome::Reserved(r)) => r,
@@ -327,9 +329,21 @@ pub(crate) async fn pay_order_route(
         }
     };
 
-    if tx.commit_reservation(updated.reservation_id).await.is_err() {
-        let _ = tx.rollback().await;
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    match tx.commit_reservation(updated.reservation_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            // The reservation expired or was released before payment; the order stays pending.
+            let _ = tx.rollback().await;
+            return error_response(
+                StatusCode::CONFLICT,
+                "reservation_not_active",
+                "stock reservation expired or was released; reserve stock again",
+            );
+        }
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     }
 
     let outbox = OutboxEventRow {
