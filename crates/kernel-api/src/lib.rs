@@ -134,6 +134,14 @@ pub fn router(state: AppState) -> Router {
             "/v1/orders/{id}/promotion",
             post(promotions::apply_promotion_route),
         )
+        .route(
+            "/v1/shipping-rates",
+            post(promotions::create_shipping_rate_route),
+        )
+        .route(
+            "/v1/orders/{id}/shipping-quote",
+            post(promotions::quote_shipping_route),
+        )
         .route("/v1/orders/{id}", get(orders::get_order_route))
         .route(
             "/v1/orders/{id}/authorize",
