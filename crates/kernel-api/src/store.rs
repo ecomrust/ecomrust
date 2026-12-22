@@ -16,7 +16,7 @@ use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 
 use crate::health::AppState;
-use crate::media::{io_failure, media_root, problem, safe_relative_path};
+use crate::media::{io_failure, media_root, open_contained_media, safe_relative_path};
 
 /// Public variant JSON. `price_minor` is the variant price when set, otherwise the product price.
 #[derive(Debug, Serialize)]
@@ -281,13 +281,9 @@ pub(crate) async fn get_public_media_content_route(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
-    let mut file = match tokio::fs::File::open(root.join(relative)).await {
+    let mut file = match open_contained_media(root, &relative).await {
         Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            tracing::error!(media_id = %media_id, "stored media bytes are missing");
-            return problem(StatusCode::NOT_FOUND, "media bytes are not available");
-        }
-        Err(err) => return io_failure(err),
+        Err(response) => return response,
     };
     let mut bytes = Vec::new();
     if let Err(err) = file.read_to_end(&mut bytes).await {

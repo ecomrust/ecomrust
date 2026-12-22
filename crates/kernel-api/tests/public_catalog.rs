@@ -213,6 +213,16 @@ async fn list_active() {
         "a variant with no price uses the product price"
     );
 
+    let south = products
+        .iter()
+        .find(|row| row["id"] == product_b_id)
+        .expect("south product");
+    let south_variant = &south["variants"][0];
+    assert_eq!(
+        south_variant["price_minor"], 1900,
+        "a listed variant keeps its own price"
+    );
+
     let with_cookie = oneshot(&store, "GET", "/v1/store/products", Some(&cookie), None).await;
     assert_eq!(with_cookie.status, 200);
     let cookie_rows: Value = serde_json::from_slice(&with_cookie.body).expect("cookie list json");
@@ -223,6 +233,14 @@ async fn list_active() {
 
     let staff = oneshot(&store, "GET", "/v1/products", None, None).await;
     assert_eq!(staff.status, 401);
+}
+
+async fn hide_product(store: &storage_postgres::PgStore, product_id: Uuid) {
+    storage_postgres::sqlx::query("UPDATE products SET active = false WHERE id = $1")
+        .bind(product_id)
+        .execute(store.pool())
+        .await
+        .expect("hide product");
 }
 
 async fn insert_product(
@@ -1180,26 +1198,28 @@ async fn download_other_product_media() {
 #[tokio::test]
 async fn download_inactive_product() {
     let (store, _schema) = migrated_store().await;
-    let cookie = headquarters(&store, &["vendor.create"]).await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.write"]).await;
     let vendor = create_vendor(&store, &cookie, "Fake Inactive Download Stall").await;
-    let inactive_id = Uuid::parse_str("00000000-0000-7000-8000-0000000000a1").expect("inactive id");
+    let product_id = Uuid::now_v7();
     insert_product(
         &store,
-        inactive_id,
+        product_id,
         vendor,
         "SKU-FAKE-INACTIVE-DOWNLOAD",
         "Fake Inactive Download",
-        false,
+        true,
     )
     .await;
-    let media_id = Uuid::parse_str("00000000-0000-7000-8000-0000000000a2").expect("media id");
     let dir = media_dir_for_test();
+    let attached = attach_fake_media(&store, &dir, &cookie, product_id, FAKE_MEDIA).await;
+    let media_id = attached["id"].as_str().expect("media id");
+    hide_product(&store, product_id).await;
 
     let downloaded = oneshot_raw(
         &store,
         Some(&dir),
         "GET",
-        &format!("/v1/store/products/{inactive_id}/media/{media_id}/content"),
+        &format!("/v1/store/products/{product_id}/media/{media_id}/content"),
         None,
         None,
         Vec::new(),
@@ -1210,32 +1230,38 @@ async fn download_inactive_product() {
         downloaded.body.is_empty(),
         "inactive product download body stays empty"
     );
+    assert_ne!(
+        downloaded.body, FAKE_MEDIA,
+        "inactive product download must not return stored bytes"
+    );
 }
 
 #[tokio::test]
 async fn download_missing_product() {
     let (store, _schema) = migrated_store().await;
-    let cookie = headquarters(&store, &["vendor.create"]).await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.write"]).await;
     let vendor = create_vendor(&store, &cookie, "Fake Missing Download Stall").await;
-    let inactive_id = Uuid::parse_str("00000000-0000-7000-8000-0000000000a3").expect("inactive id");
+    let product_id = Uuid::now_v7();
     insert_product(
         &store,
-        inactive_id,
+        product_id,
         vendor,
         "SKU-FAKE-MISSING-DOWNLOAD",
         "Fake Missing Download",
-        false,
+        true,
     )
     .await;
-    let missing_id = Uuid::now_v7();
-    let media_id = Uuid::parse_str("00000000-0000-7000-8000-0000000000a4").expect("media id");
     let dir = media_dir_for_test();
+    let attached = attach_fake_media(&store, &dir, &cookie, product_id, FAKE_MEDIA).await;
+    let media_id = attached["id"].as_str().expect("media id");
+    hide_product(&store, product_id).await;
+    let missing_id = Uuid::now_v7();
 
     let inactive = oneshot_raw(
         &store,
         Some(&dir),
         "GET",
-        &format!("/v1/store/products/{inactive_id}/media/{media_id}/content"),
+        &format!("/v1/store/products/{product_id}/media/{media_id}/content"),
         None,
         None,
         Vec::new(),
@@ -1256,8 +1282,79 @@ async fn download_missing_product() {
         missing.body.is_empty(),
         "missing product download body stays empty"
     );
+    assert_ne!(inactive.body, FAKE_MEDIA);
     assert_eq!(missing.status, inactive.status);
     assert_eq!(missing.body, inactive.body);
+}
+
+#[tokio::test]
+async fn download_rejects_symlink_outside_media_dir() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.read", "catalog.write"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Symlink Media Stall").await;
+    let product_id = Uuid::now_v7();
+    insert_product(
+        &store,
+        product_id,
+        vendor,
+        "SKU-FAKE-SYMLINK-MEDIA",
+        "Fake Symlink Media",
+        true,
+    )
+    .await;
+    let dir = media_dir_for_test();
+    let attached = attach_fake_media(&store, &dir, &cookie, product_id, FAKE_MEDIA).await;
+    let media_id = attached["id"].as_str().expect("media id");
+    let storage_key = attached["storage_key"].as_str().expect("storage key");
+    let stored = stored_media_path(&dir, storage_key);
+    let outside = std::env::temp_dir().join(format!(
+        "ecomrust-outside-media-{}",
+        Uuid::now_v7().simple()
+    ));
+    let secret = b"outside-media-bytes";
+    std::fs::write(&outside, secret).expect("write outside file");
+    std::fs::remove_file(&stored).expect("remove stored file");
+    std::os::unix::fs::symlink(&outside, &stored).expect("plant symlink");
+
+    let public = oneshot_raw(
+        &store,
+        Some(&dir),
+        "GET",
+        &format!("/v1/store/products/{product_id}/media/{media_id}/content"),
+        None,
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_ne!(
+        public.status, 200,
+        "public download must not follow a symlink"
+    );
+    assert_ne!(
+        public.body, secret,
+        "public download must not return outside bytes"
+    );
+
+    let staff = oneshot_raw(
+        &store,
+        Some(&dir),
+        "GET",
+        &format!("/v1/products/{product_id}/media/{media_id}/content"),
+        Some(&cookie),
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_ne!(
+        staff.status, 200,
+        "staff download must not follow a symlink"
+    );
+    assert_ne!(
+        staff.body, secret,
+        "staff download must not return outside bytes"
+    );
+
+    let _ = std::fs::remove_file(&outside);
 }
 
 #[tokio::test]

@@ -36,7 +36,7 @@ Shoppers read the public catalog with no staff session. The four reads are `GET 
 
 A public product includes `id`, `vendor_id`, `title`, `currency`, `price_minor`, and `variants`. A public variant includes `id`, `size`, `color`, and `price_minor`. Variant `price_minor` is the effective price. A public media item includes `id`, `product_id`, `content_type`, `byte_size`, and `created_at`.
 
-An inactive or missing product returns 404. Staff `/v1/products` routes still require a session. This phase adds no pagination, no vendor filter, and no guest checkout.
+An inactive or missing product returns 404. A media download returns stored bytes only when the file is a regular file inside the media directory. Staff `/v1/products` routes still require a session. The public catalog has no pagination, no vendor filter, and no guest checkout.
 
 ```
 assets/brand/ecomrust-svg-black-logo.svg
