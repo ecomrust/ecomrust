@@ -12,6 +12,10 @@ Staff with `catalog.write` create a vendor promotion or shipping rate. Staff wit
 
 Order totals use `total = subtotal + tax + shipping - discount` in minor units. Manual tax stays on the subtotal before discount. Shipping quotes use kernel-held rates only. Replacing or placing a draft clears shipping when the stored quote currency no longer matches the order. Quote history stays on the order.
 
+## Split fulfillment
+
+Staff with `order.write` fulfill selected lines with `POST /v1/orders/{id}/fulfillments`. The body requires `fulfillment_ref`, `line_ids`, and `idempotency_key`. Warehouse staff may fulfill only lines in their warehouse binding. The order stays paid while any line is open. POST /v1/orders/{id}/fulfill still closes every still-open line. Fulfillment does not move stock. Order reads include each line's `fulfillment_state`, `fulfillment_ref`, and `fulfilled_at`.
+
 ```
 assets/brand/ecomrust-svg-black-logo.svg
 ```
