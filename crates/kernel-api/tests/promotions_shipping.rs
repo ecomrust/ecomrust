@@ -542,3 +542,258 @@ async fn promotion_replace_rejection_rbac_and_audit() {
         .collect();
     assert!(topics.iter().all(|topic| !topic.contains("promotion")));
 }
+
+async fn create_rate(
+    store: &storage_postgres::PgStore,
+    cookie: &str,
+    vendor_id: Uuid,
+    method_code: &str,
+    amount_minor: i64,
+    currency: &str,
+    active: bool,
+) -> common::Call {
+    oneshot(
+        store,
+        "POST",
+        "/v1/shipping-rates",
+        Some(cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "method_code": method_code,
+                "amount_minor": amount_minor,
+                "currency": currency,
+                "active": active,
+            })
+            .to_string(),
+        ),
+    )
+    .await
+}
+
+async fn quote_method(
+    store: &storage_postgres::PgStore,
+    cookie: &str,
+    order_id: &str,
+    method_code: &str,
+) -> common::Call {
+    oneshot(
+        store,
+        "POST",
+        &format!("/v1/orders/{order_id}/shipping-quote"),
+        Some(cookie),
+        Some(&json!({ "method_code": method_code }).to_string()),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn shipping_quote_persists_kernel_rate_on_pending_order() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Ship Vendor").await;
+    let (product_id, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor, "SKU-SHIP-001", 2000).await;
+    let order = create_pending(
+        &store,
+        &cookie,
+        vendor,
+        &product_id,
+        &warehouse_id,
+        "ship-order-1",
+    )
+    .await;
+    let order_id = order["id"].as_str().expect("order id");
+    let before_total = order["total_minor"].as_i64().expect("total");
+
+    let created = create_rate(&store, &cookie, vendor, " standard ", 500, "usd", true).await;
+    assert_eq!(created.status, 201, "shipping rate create must succeed");
+    let rate: Value = serde_json::from_slice(&created.body).expect("json");
+    assert_eq!(rate["method_code"], "STANDARD");
+    assert_eq!(rate["currency"], "USD");
+
+    let quoted = quote_method(&store, &cookie, order_id, " standard ").await;
+    assert_eq!(quoted.status, 200, "shipping quote must succeed");
+    let updated: Value = serde_json::from_slice(&quoted.body).expect("json");
+    assert_eq!(updated["shipping_minor"], 500);
+    assert!(updated["shipping_quote_id"].as_str().is_some());
+    assert_eq!(updated["total_minor"], before_total + 500);
+}
+
+#[tokio::test]
+async fn shipping_quote_replace_rejection_and_combined_total() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Quote Vendor").await;
+    let other = create_vendor(&store, &cookie, "Other Ship Vendor").await;
+    let (product_id, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor, "SKU-SHIP-002", 2000).await;
+    let order = create_pending(
+        &store,
+        &cookie,
+        vendor,
+        &product_id,
+        &warehouse_id,
+        "ship-order-2",
+    )
+    .await;
+    let order_id = order["id"].as_str().expect("order id").to_owned();
+
+    assert_eq!(
+        create_rate(&store, &cookie, vendor, "STANDARD", 500, "USD", true)
+            .await
+            .status,
+        201
+    );
+    assert_eq!(
+        create_rate(&store, &cookie, vendor, "EXPRESS", 800, "USD", true)
+            .await
+            .status,
+        201
+    );
+    assert_eq!(
+        create_rate(&store, &cookie, vendor, "EURO", 400, "EUR", true)
+            .await
+            .status,
+        201
+    );
+    assert_eq!(
+        create_rate(&store, &cookie, vendor, "OFF", 100, "USD", false)
+            .await
+            .status,
+        201
+    );
+    assert_eq!(
+        create_rate(&store, &cookie, vendor, "FREE", 0, "USD", true)
+            .await
+            .status,
+        201
+    );
+    assert_eq!(
+        create_rate(&store, &cookie, vendor, "BAD", -1, "USD", true)
+            .await
+            .status,
+        400
+    );
+
+    let first = quote_method(&store, &cookie, &order_id, "STANDARD").await;
+    assert_eq!(first.status, 200);
+    let first_order: Value = serde_json::from_slice(&first.body).expect("json");
+    let second = quote_method(&store, &cookie, &order_id, "EXPRESS").await;
+    assert_eq!(second.status, 200);
+    let second_order: Value = serde_json::from_slice(&second.body).expect("json");
+    assert_ne!(
+        second_order["shipping_quote_id"],
+        first_order["shipping_quote_id"]
+    );
+    assert_eq!(second_order["shipping_minor"], 800);
+    assert_eq!(second_order["total_minor"], 3000);
+
+    for method in ["MISSING", "OFF", "EURO"] {
+        let rejected = quote_method(&store, &cookie, &order_id, method).await;
+        assert_eq!(rejected.status, 422, "{method} must be rejected");
+    }
+
+    let draft = oneshot(
+        &store,
+        "POST",
+        "/v1/order-drafts",
+        Some(&cookie),
+        Some(&json!({"vendor_id": vendor, "idempotency_key": "ship-empty"}).to_string()),
+    )
+    .await;
+    assert_eq!(draft.status, 201);
+    let draft_body: Value = serde_json::from_slice(&draft.body).expect("json");
+    let draft_id = draft_body["id"].as_str().expect("draft id");
+    let empty_quote = quote_method(&store, &cookie, draft_id, "STANDARD").await;
+    assert_eq!(empty_quote.status, 422);
+
+    assert_eq!(
+        create_promotion(&store, &cookie, vendor, "SAVE500", "fixed", 500, true)
+            .await
+            .status,
+        201
+    );
+    let combined_order = create_pending(
+        &store,
+        &cookie,
+        vendor,
+        &product_id,
+        &warehouse_id,
+        "ship-order-3",
+    )
+    .await;
+    let combined_id = combined_order["id"].as_str().expect("order id").to_owned();
+    assert_eq!(
+        apply_code(&store, &cookie, &combined_id, "SAVE500")
+            .await
+            .status,
+        200
+    );
+    let combined = quote_method(&store, &cookie, &combined_id, "STANDARD").await;
+    assert_eq!(combined.status, 200);
+    let combined_body: Value = serde_json::from_slice(&combined.body).expect("json");
+    assert_eq!(combined_body["subtotal_minor"], 2000);
+    assert_eq!(combined_body["tax_minor"], 200);
+    assert_eq!(combined_body["shipping_minor"], 500);
+    assert_eq!(combined_body["discount_minor"], 500);
+    assert_eq!(combined_body["total_minor"], 2200);
+
+    let pay = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{combined_id}/pay"),
+        Some(&cookie),
+        Some(&json!({ "payment_ref": "MANUAL-PAY-SHIP" }).to_string()),
+    )
+    .await;
+    assert_eq!(pay.status, 200);
+    let paid_quote = quote_method(&store, &cookie, &combined_id, "EXPRESS").await;
+    assert_eq!(paid_quote.status, 409);
+
+    let reader = vendor_staff_cookie(&store, &cookie, vendor, &["order.write"]).await;
+    let denied_rate = create_rate(&store, &reader, vendor, "NOPE", 10, "USD", true).await;
+    assert_eq!(denied_rate.status, 403);
+
+    let outsider = vendor_staff_cookie(&store, &cookie, other, &["order.write"]).await;
+    let pending = create_pending(
+        &store,
+        &cookie,
+        vendor,
+        &product_id,
+        &warehouse_id,
+        "ship-order-4",
+    )
+    .await;
+    let pending_id = pending["id"].as_str().expect("order id");
+    let denied_quote = quote_method(&store, &outsider, pending_id, "STANDARD").await;
+    assert_eq!(denied_quote.status, 403);
+
+    let audit: Value = serde_json::from_slice(
+        &oneshot(&store, "GET", "/v1/audit?limit=200", Some(&cookie), None)
+            .await
+            .body,
+    )
+    .expect("json");
+    let actions: Vec<&str> = audit["events"]
+        .as_array()
+        .expect("audit")
+        .iter()
+        .filter_map(|event| event["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"order.shipping_quoted"));
+
+    let outbox: Value = serde_json::from_slice(
+        &oneshot(&store, "GET", "/v1/outbox", Some(&cookie), None)
+            .await
+            .body,
+    )
+    .expect("json");
+    let topics: Vec<&str> = outbox["events"]
+        .as_array()
+        .expect("outbox")
+        .iter()
+        .filter_map(|event| event["topic"].as_str())
+        .collect();
+    assert!(topics.iter().all(|topic| !topic.contains("shipping")));
+}

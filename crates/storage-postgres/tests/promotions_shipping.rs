@@ -6,7 +6,8 @@ mod common;
 
 use common::{SchemaGuard, fake_id, require_database_url};
 use storage_contract::{
-    OrderOutboxPort, OrderRow, PromotionRow, PromotionShippingPort, StoragePort, StorageTx,
+    OrderOutboxPort, OrderRow, PromotionRow, PromotionShippingPort, ShippingQuoteRow,
+    ShippingRateRow, StoragePort, StorageTx,
 };
 use storage_postgres::PgStore;
 use uuid::Uuid;
@@ -105,4 +106,53 @@ async fn promotion_round_trips_and_new_order_stores_money_defaults() {
     StorageTx::rollback(tx)
         .await
         .unwrap_or_else(|e| panic!("rollback read: {e}"));
+}
+
+#[tokio::test]
+async fn shipping_rate_and_quote_history_round_trip() {
+    let (_schema, store) = migrated_store().await;
+    let vendor_id = Uuid::now_v7();
+    let order = draft_order(vendor_id);
+    let rate = ShippingRateRow {
+        id: Uuid::now_v7(),
+        vendor_id,
+        method_code: "STANDARD".to_owned(),
+        amount_minor: 500,
+        currency: "USD".to_owned(),
+        active: true,
+    };
+
+    let mut tx = StoragePort::begin(&store)
+        .await
+        .unwrap_or_else(|e| panic!("begin: {e}"));
+    OrderOutboxPort::create_order(&mut tx, &order)
+        .await
+        .unwrap_or_else(|e| panic!("create draft: {e}"));
+    let stored_rate = PromotionShippingPort::create_shipping_rate(&mut tx, &rate)
+        .await
+        .unwrap_or_else(|e| panic!("create rate: {e}"));
+    let found = PromotionShippingPort::find_active_shipping_rate(&mut tx, vendor_id, "STANDARD")
+        .await
+        .unwrap_or_else(|e| panic!("find rate: {e}"))
+        .unwrap_or_else(|| panic!("rate must be readable"));
+    assert_eq!(found.amount_minor, 500);
+    assert_eq!(found.id, stored_rate.id);
+
+    let quote = ShippingQuoteRow {
+        id: Uuid::now_v7(),
+        order_id: order.id,
+        method_code: "STANDARD".to_owned(),
+        amount_minor: 500,
+        currency: "USD".to_owned(),
+    };
+    let stored_quote = PromotionShippingPort::insert_shipping_quote(&mut tx, &quote)
+        .await
+        .unwrap_or_else(|e| panic!("insert quote: {e}"));
+    let history = PromotionShippingPort::list_shipping_quotes(&mut tx, order.id)
+        .await
+        .unwrap_or_else(|e| panic!("list quotes: {e}"));
+    assert_eq!(history, vec![stored_quote]);
+    StorageTx::commit(tx)
+        .await
+        .unwrap_or_else(|e| panic!("commit: {e}"));
 }
