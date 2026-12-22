@@ -5,6 +5,9 @@
 mod common;
 
 use common::{SchemaGuard, fake_id, require_database_url};
+use sqlx::Connection;
+use sqlx::Row;
+use sqlx::postgres::PgConnection;
 use storage_contract::{
     OrderOutboxPort, OrderRow, PromotionRow, PromotionShippingPort, ShippingQuoteRow,
     ShippingRateRow, StoragePort, StorageTx,
@@ -155,4 +158,81 @@ async fn shipping_rate_and_quote_history_round_trip() {
     StorageTx::commit(tx)
         .await
         .unwrap_or_else(|e| panic!("commit: {e}"));
+}
+
+#[tokio::test]
+async fn migration_0013_keeps_existing_order_totals() {
+    let url = require_database_url();
+    let schema = SchemaGuard::create().await;
+    let mut conn = PgConnection::connect(&url)
+        .await
+        .unwrap_or_else(|e| panic!("connect: {e}"));
+    let search_path = format!("SET search_path TO \"{}\"", schema.name());
+    // SAFETY: SchemaGuard names are ascii alphanumeric plus underscore.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(search_path))
+        .execute(&mut conn)
+        .await
+        .unwrap_or_else(|e| panic!("search_path: {e}"));
+
+    let migrations = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&migrations)
+        .unwrap_or_else(|e| panic!("read migrations: {e}"))
+        .map(|entry| {
+            entry
+                .unwrap_or_else(|e| panic!("migration entry: {e}"))
+                .path()
+        })
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("sql"))
+        .collect();
+    files.sort();
+    let replay = files
+        .iter()
+        .find(|path| {
+            path.file_name().and_then(|name| name.to_str())
+                == Some("0013_promotions_and_shipping.sql")
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("0013 migration must exist"));
+    for path in files.iter().filter(|path| *path < &replay) {
+        let sql = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        // SAFETY: migration files are the committed schema scripts.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap_or_else(|e| panic!("apply {}: {e}", path.display()));
+    }
+
+    let order_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO orders (id, vendor_id, currency, subtotal_minor, tax_minor, total_minor, state, idempotency_key) \
+         VALUES ($1, $2, 'USD', 2000, 200, 2200, 'draft', $3)",
+    )
+    .bind(order_id)
+    .bind(Uuid::now_v7())
+    .bind(format!("legacy-{}", fake_id()))
+    .execute(&mut conn)
+    .await
+    .unwrap_or_else(|e| panic!("insert existing order: {e}"));
+
+    let sql = std::fs::read_to_string(&replay).unwrap_or_else(|e| panic!("read 0013: {e}"));
+    // SAFETY: 0013 is the committed additive migration.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut conn)
+        .await
+        .unwrap_or_else(|e| panic!("apply 0013: {e}"));
+
+    let row = sqlx::query(
+        "SELECT total_minor, discount_minor, shipping_minor, promotion_id, shipping_quote_id \
+         FROM orders WHERE id = $1",
+    )
+    .bind(order_id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap_or_else(|e| panic!("read migrated order: {e}"));
+    assert_eq!(row.get::<i64, _>("total_minor"), 2200);
+    assert_eq!(row.get::<i64, _>("discount_minor"), 0);
+    assert_eq!(row.get::<i64, _>("shipping_minor"), 0);
+    assert_eq!(row.get::<Option<Uuid>, _>("promotion_id"), None);
+    assert_eq!(row.get::<Option<Uuid>, _>("shipping_quote_id"), None);
 }
