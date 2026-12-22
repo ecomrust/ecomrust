@@ -121,8 +121,8 @@ pub(crate) async fn get_public_product_route(
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let product = match tx.find_product(product_id).await {
-        Ok(Some(row)) => row,
-        Ok(None) => {
+        Ok(Some(row)) if row.active => row,
+        Ok(_) => {
             let _ = tx.commit().await;
             return StatusCode::NOT_FOUND.into_response();
         }

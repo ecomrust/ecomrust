@@ -591,3 +591,156 @@ async fn get_active_product() {
     assert_public_product_fields(&cookie_product);
     assert_eq!(cookie_product["id"], product_id);
 }
+
+async fn vendor_staff(
+    store: &storage_postgres::PgStore,
+    hq_cookie: &str,
+    vendor_id: Uuid,
+    permissions: &[&str],
+) -> String {
+    let address = format!("vendor-store-{}@example.test", Uuid::now_v7().simple());
+    let created = oneshot(
+        store,
+        "POST",
+        &format!("/v1/vendors/{vendor_id}/employees"),
+        Some(hq_cookie),
+        Some(
+            &json!({
+                "email": address,
+                "password": PASSWORD,
+                "scope": "vendor",
+                "permissions": permissions,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, 201, "vendor staff must be created");
+    let login = oneshot(
+        store,
+        "POST",
+        "/v1/session",
+        None,
+        Some(&json!({"email": address, "password": PASSWORD}).to_string()),
+    )
+    .await;
+    assert_eq!(login.status, 204);
+    session_cookie(login.set_cookie.as_deref().expect("cookie"))
+}
+
+#[tokio::test]
+async fn hidden_product_404() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.write"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Hidden Stall").await;
+    let inactive_id = Uuid::parse_str("00000000-0000-7000-8000-000000000061").expect("inactive id");
+    insert_product(
+        &store,
+        inactive_id,
+        vendor,
+        "SKU-FAKE-INACTIVE-GET",
+        "Fake Inactive Read",
+        false,
+    )
+    .await;
+
+    let missing_id = Uuid::parse_str("00000000-0000-7000-8000-000000000062").expect("missing id");
+    let hidden = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/store/products/{inactive_id}"),
+        None,
+        None,
+    )
+    .await;
+    let missing = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/store/products/{missing_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(hidden.status, 404);
+    assert_eq!(missing.status, 404);
+    assert!(hidden.body.is_empty(), "inactive product body stays empty");
+    assert!(missing.body.is_empty(), "missing product body stays empty");
+    assert_eq!(hidden.body, missing.body);
+}
+
+#[tokio::test]
+async fn get_omits_inactive_variant() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["vendor.create", "catalog.write"]).await;
+    let vendor = create_vendor(&store, &cookie, "Fake Variant Read Stall").await;
+    let product_id = Uuid::parse_str("00000000-0000-7000-8000-000000000071").expect("product id");
+    insert_product(
+        &store,
+        product_id,
+        vendor,
+        "SKU-FAKE-ONLY-HIDDEN-VAR",
+        "Fake Hidden Variant Product",
+        true,
+    )
+    .await;
+    insert_variant(
+        &store,
+        Uuid::parse_str("00000000-0000-7000-8000-000000000072").expect("inactive variant"),
+        product_id,
+        "SKU-FAKE-ONLY-HIDDEN-VAR-M",
+        "M",
+        "Gray",
+        false,
+    )
+    .await;
+
+    let shown = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/store/products/{product_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(shown.status, 200);
+    let product: Value = serde_json::from_slice(&shown.body).expect("public product");
+    assert_public_product_fields(&product);
+    assert_eq!(product["variants"], json!([]));
+}
+
+#[tokio::test]
+async fn staff_get_still_returns_inactive() {
+    let (store, _schema) = migrated_store().await;
+    let hq = headquarters(
+        &store,
+        &[
+            "vendor.create",
+            "vendor_employee.create",
+            "catalog.read",
+            "catalog.write",
+        ],
+    )
+    .await;
+    let vendor = create_vendor(&store, &hq, "Fake Staff Read Stall").await;
+    let inactive_id = Uuid::parse_str("00000000-0000-7000-8000-000000000081").expect("inactive id");
+    insert_product(
+        &store,
+        inactive_id,
+        vendor,
+        "SKU-FAKE-STAFF-INACTIVE",
+        "Fake Staff Inactive",
+        false,
+    )
+    .await;
+
+    let path = format!("/v1/products/{inactive_id}");
+    let anonymous = oneshot(&store, "GET", &path, None, None).await;
+    assert_eq!(anonymous.status, 401);
+
+    let staff = vendor_staff(&store, &hq, vendor, &["catalog.read"]).await;
+    let shown = oneshot(&store, "GET", &path, Some(&staff), None).await;
+    assert_eq!(shown.status, 200);
+    let product: Value = serde_json::from_slice(&shown.body).expect("staff product");
+    assert_eq!(product["sku"], "SKU-FAKE-STAFF-INACTIVE");
+    assert_eq!(product["active"], false);
+}
