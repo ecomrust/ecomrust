@@ -13,9 +13,8 @@ use uuid::Uuid;
 
 const PASSWORD: &str = "correct horse battery staple";
 
-static STAFF_PHC: LazyLock<String> = LazyLock::new(|| {
-    hash_password(PASSWORD).expect("staff test password must hash")
-});
+static STAFF_PHC: LazyLock<String> =
+    LazyLock::new(|| hash_password(PASSWORD).expect("staff test password must hash"));
 
 fn email() -> String {
     format!("{}@example.test", common::fake_id())
@@ -69,7 +68,10 @@ async fn login_sets_httponly_lax_cookie_and_does_not_echo_the_token() {
     )
     .await;
 
-    assert_eq!(response.status, 204, "login must succeed with an empty body");
+    assert_eq!(
+        response.status, 204,
+        "login must succeed with an empty body"
+    );
     assert!(
         response.body.is_empty(),
         "login body must not echo the session token: {}",
@@ -82,8 +84,14 @@ async fn login_sets_httponly_lax_cookie_and_does_not_echo_the_token() {
     let cookie = session_cookie(header);
     let token = cookie.split_once('=').map(|(_, token)| token).unwrap_or("");
     let raw = String::from_utf8_lossy(&response.body);
-    assert!(!raw.contains(&cookie), "login body must not contain the cookie");
-    assert!(!raw.contains(token), "login body must not contain the raw token");
+    assert!(
+        !raw.contains(&cookie),
+        "login body must not contain the cookie"
+    );
+    assert!(
+        !raw.contains(token),
+        "login body must not contain the raw token"
+    );
 }
 
 #[tokio::test]
