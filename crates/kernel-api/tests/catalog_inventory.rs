@@ -426,3 +426,366 @@ async fn expired_reservations_return_stock_after_a_restart_sweep() {
         "stock is reservable again after the sweep"
     );
 }
+
+#[tokio::test]
+async fn product_with_size_and_color_variants_can_be_created_and_read_through_api() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["catalog.read", "catalog.write"]).await;
+    let vendor_id = Uuid::now_v7();
+
+    let created = oneshot(
+        &store,
+        "POST",
+        "/v1/products",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "sku": "KURTA-IND-001",
+                "title": "Handloom Kurta",
+                "currency": "inr",
+                "price_minor": 149_900,
+                "variants": [
+                    { "sku": "KURTA-IND-001-M-INDIGO", "size": "M", "color": "Indigo" },
+                    { "sku": "KURTA-IND-001-L-BLACK", "size": "L", "color": "Black", "price_minor": 159_900 }
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let body: Value = serde_json::from_slice(&created.body).expect("json");
+    assert_eq!(body["currency"], "INR");
+    assert_eq!(body["price_minor"], 149_900);
+    let product_id = body["id"].as_str().expect("product id");
+    let created_variants = body["variants"].as_array().expect("variants array");
+    assert_eq!(created_variants.len(), 2);
+
+    // Read single product with variants
+    let fetched = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/products/{product_id}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(fetched.status, 200);
+    let fetched_body: Value = serde_json::from_slice(&fetched.body).expect("json");
+    let fetched_variants = fetched_body["variants"].as_array().expect("variants");
+    assert_eq!(fetched_variants.len(), 2);
+    assert!(
+        fetched_variants
+            .iter()
+            .any(|v| v["size"] == "M" && v["color"] == "Indigo")
+    );
+    assert!(
+        fetched_variants
+            .iter()
+            .any(|v| v["size"] == "L" && v["color"] == "Black" && v["price_minor"] == 159_900)
+    );
+
+    // Read dedicated variants endpoint
+    let variants_resp = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/products/{product_id}/variants"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(variants_resp.status, 200);
+    let variants_list: Vec<Value> = serde_json::from_slice(&variants_resp.body).expect("json");
+    assert_eq!(variants_list.len(), 2);
+
+    // List products includes nested variants
+    let listed = oneshot(&store, "GET", "/v1/products", Some(&cookie), None).await;
+    assert_eq!(listed.status, 200);
+    let list_body: Vec<Value> = serde_json::from_slice(&listed.body).expect("json");
+    let found = list_body
+        .iter()
+        .find(|p| p["id"] == product_id)
+        .expect("product in list");
+    assert_eq!(found["variants"].as_array().expect("variants").len(), 2);
+}
+
+#[tokio::test]
+async fn invalid_currency_duplicate_variants_and_unknown_fields_are_rejected() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, &["catalog.read", "catalog.write"]).await;
+    let vendor_id = Uuid::now_v7();
+
+    // Non-alpha currency rejected with 400
+    let bad_currency = oneshot(
+        &store,
+        "POST",
+        "/v1/products",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "sku": "SKU-BAD-CURR",
+                "title": "Bad Currency",
+                "currency": "123",
+                "price_minor": 500
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(bad_currency.status, 400);
+
+    // Duplicate (size, color) variant rejected with 400
+    let dup_variant = oneshot(
+        &store,
+        "POST",
+        "/v1/products",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "sku": "SKU-DUP-VAR",
+                "title": "Dup Variant",
+                "currency": "INR",
+                "price_minor": 500,
+                "variants": [
+                    { "sku": "SKU-DUP-1", "size": "M", "color": "Red" },
+                    { "sku": "SKU-DUP-2", "size": "m", "color": "red" }
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(dup_variant.status, 400);
+
+    // Unknown field rejected by serde(deny_unknown_fields) with 422
+    let unknown_field = oneshot(
+        &store,
+        "POST",
+        "/v1/products",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "sku": "SKU-UNK",
+                "title": "Unknown Field",
+                "currency": "INR",
+                "price_minor": 500,
+                "unexpected": true
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(unknown_field.status, 422);
+}
+
+#[tokio::test]
+async fn setting_on_hand_below_reserved_returns_conflict() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(
+        &store,
+        &["catalog.read", "catalog.write", "inventory.manage"],
+    )
+    .await;
+    let (warehouse_id, product_id) = stocked_product(&store, &cookie, "SKU-CONFLICT", 5).await;
+
+    let res = oneshot(
+        &store,
+        "POST",
+        "/v1/reservations",
+        Some(&cookie),
+        Some(
+            &json!({
+                "warehouse_id": warehouse_id,
+                "product_id": product_id,
+                "quantity": 4,
+                "idempotency_key": "idem-conflict-hold"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(res.status, 201);
+
+    // Attempting to lower on_hand below reserved (4) violates CHECK constraint -> 409 Conflict
+    let bad_set = oneshot(
+        &store,
+        "PUT",
+        &format!("/v1/inventory/{warehouse_id}/{product_id}"),
+        Some(&cookie),
+        Some(&json!({ "on_hand": 2 }).to_string()),
+    )
+    .await;
+    assert_eq!(bad_set.status, 409);
+}
+
+#[tokio::test]
+async fn warehouse_scoped_staff_can_release_own_warehouse_reservation_and_is_denied_other() {
+    let (store, _schema) = migrated_store().await;
+    let hq_cookie = headquarters(
+        &store,
+        &["catalog.read", "catalog.write", "inventory.manage"],
+    )
+    .await;
+    let vendor_id = kernel::open_vendor(&store, "Scoped Vendor")
+        .await
+        .expect("open vendor");
+
+    let create_wh = |code: &'static str, name: &'static str| {
+        let store = &store;
+        let hq_cookie = &hq_cookie;
+        async move {
+            let resp = oneshot(
+                store,
+                "POST",
+                "/v1/catalog/warehouses",
+                Some(hq_cookie),
+                Some(
+                    &json!({
+                        "vendor_id": vendor_id,
+                        "code": code,
+                        "name": name
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+            assert_eq!(resp.status, 201);
+            serde_json::from_slice::<Value>(&resp.body).expect("json")["id"]
+                .as_str()
+                .expect("wh id")
+                .to_string()
+        }
+    };
+    let wh_a = create_wh("WH-SCOPE-A", "Warehouse A").await;
+    let wh_b = create_wh("WH-SCOPE-B", "Warehouse B").await;
+    let wh_a_id: Uuid = wh_a.parse().expect("uuid");
+
+    let prod_resp = oneshot(
+        &store,
+        "POST",
+        "/v1/products",
+        Some(&hq_cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "sku": "SKU-WH-SCOPE",
+                "title": "Scoped Stock Item",
+                "currency": "INR",
+                "price_minor": 10_000
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(prod_resp.status, 201);
+    let prod_id = serde_json::from_slice::<Value>(&prod_resp.body).expect("json")["id"]
+        .as_str()
+        .expect("prod id")
+        .to_string();
+
+    for wh in [&wh_a, &wh_b] {
+        let put = oneshot(
+            &store,
+            "PUT",
+            &format!("/v1/inventory/{wh}/{prod_id}"),
+            Some(&hq_cookie),
+            Some(&json!({ "on_hand": 5 }).to_string()),
+        )
+        .await;
+        assert_eq!(put.status, 200);
+    }
+
+    // Reserve in both warehouses
+    let res_a = oneshot(
+        &store,
+        "POST",
+        "/v1/reservations",
+        Some(&hq_cookie),
+        Some(
+            &json!({
+                "warehouse_id": wh_a,
+                "product_id": prod_id,
+                "quantity": 2,
+                "idempotency_key": "idem-wh-a"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(res_a.status, 201);
+    let res_a_id = serde_json::from_slice::<Value>(&res_a.body).expect("json")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let res_b = oneshot(
+        &store,
+        "POST",
+        "/v1/reservations",
+        Some(&hq_cookie),
+        Some(
+            &json!({
+                "warehouse_id": wh_b,
+                "product_id": prod_id,
+                "quantity": 2,
+                "idempotency_key": "idem-wh-b"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(res_b.status, 201);
+    let res_b_id = serde_json::from_slice::<Value>(&res_b.body).expect("json")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    // Create warehouse-scoped staff bound only to wh_a with inventory.manage
+    let staff_email = format!("wh-a-op-{}@example.test", Uuid::now_v7().simple());
+    kernel::hire_staff(
+        &store,
+        &staff_email,
+        PASSWORD,
+        kernel::StaffPlacement::Warehouse(wh_a_id),
+        &["inventory.manage".to_string()],
+    )
+    .await
+    .expect("hire warehouse staff");
+
+    let login = oneshot(
+        &store,
+        "POST",
+        "/v1/session",
+        None,
+        Some(&json!({"email": staff_email, "password": PASSWORD}).to_string()),
+    )
+    .await;
+    assert_eq!(login.status, 204);
+    let wh_cookie = session_cookie(login.set_cookie.as_deref().expect("cookie"));
+
+    // Denied on wh_b
+    let denied = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/reservations/{res_b_id}/release"),
+        Some(&wh_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(denied.status, 403);
+
+    // Allowed on wh_a
+    let allowed = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/reservations/{res_a_id}/release"),
+        Some(&wh_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(allowed.status, 200);
+}

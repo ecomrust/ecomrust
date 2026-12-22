@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -10,8 +10,8 @@ use kernel::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use storage_contract::{
-    AuditEvent, CatalogInventoryPort, InventoryLevelRow, PersistError, ProductRow, ReserveOutcome,
-    StockReservationRow, StoragePort, StorageTx, WarehouseRow,
+    AuditEvent, CatalogInventoryPort, InventoryLevelRow, PersistError, ProductRow,
+    ProductVariantRow, ReserveOutcome, StockReservationRow, StoragePort, StorageTx, WarehouseRow,
 };
 use time::{Duration as TimeDuration, OffsetDateTime};
 use uuid::Uuid;
@@ -27,12 +27,50 @@ use crate::AppState;
 use crate::session::token_from_headers;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateProductVariantRequest {
+    sku: String,
+    size: String,
+    color: String,
+    #[serde(default)]
+    price_minor: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CreateProductRequest {
     vendor_id: Uuid,
     sku: String,
     title: String,
     currency: String,
     price_minor: i64,
+    #[serde(default)]
+    variants: Vec<CreateProductVariantRequest>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ProductVariantView {
+    id: Uuid,
+    product_id: Uuid,
+    sku: String,
+    size: String,
+    color: String,
+    price_minor: Option<i64>,
+    active: bool,
+}
+
+impl From<ProductVariantRow> for ProductVariantView {
+    fn from(r: ProductVariantRow) -> Self {
+        Self {
+            id: r.id,
+            product_id: r.product_id,
+            sku: r.sku,
+            size: r.size,
+            color: r.color,
+            price_minor: r.price_minor,
+            active: r.active,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -44,10 +82,11 @@ pub(crate) struct ProductView {
     currency: String,
     price_minor: i64,
     active: bool,
+    variants: Vec<ProductVariantView>,
 }
 
-impl From<ProductRow> for ProductView {
-    fn from(r: ProductRow) -> Self {
+impl ProductView {
+    fn from_parts(r: ProductRow, variants: Vec<ProductVariantRow>) -> Self {
         Self {
             id: r.id,
             vendor_id: r.vendor_id,
@@ -56,11 +95,13 @@ impl From<ProductRow> for ProductView {
             currency: r.currency,
             price_minor: r.price_minor,
             active: r.active,
+            variants: variants.into_iter().map(ProductVariantView::from).collect(),
         }
     }
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CreateWarehouseRequest {
     vendor_id: Uuid,
     code: String,
@@ -87,6 +128,7 @@ impl From<WarehouseRow> for WarehouseView {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SetInventoryRequest {
     on_hand: i64,
 }
@@ -113,6 +155,7 @@ impl From<InventoryLevelRow> for InventoryView {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ReserveStockRequest {
     warehouse_id: Uuid,
     product_id: Uuid,
@@ -147,6 +190,21 @@ impl From<StockReservationRow> for ReservationView {
     }
 }
 
+fn is_valid_iso_currency(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 3 && trimmed.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn map_write_error(context: &'static str, err: &PersistError) -> Response {
+    match err {
+        PersistError::Conflict { .. } => StatusCode::CONFLICT.into_response(),
+        _ => {
+            tracing::error!(error = %err, context, "catalog persistence error");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 pub(crate) async fn create_product_route(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -154,7 +212,7 @@ pub(crate) async fn create_product_route(
 ) -> Response {
     if body.sku.trim().is_empty()
         || body.title.trim().is_empty()
-        || body.currency.trim().len() != 3
+        || !is_valid_iso_currency(&body.currency)
         || body.price_minor < 0
     {
         return (
@@ -163,6 +221,28 @@ pub(crate) async fn create_product_route(
         )
             .into_response();
     }
+
+    let mut seen_skus = BTreeSet::new();
+    let mut seen_attrs = BTreeSet::new();
+    for v in &body.variants {
+        let v_sku = v.sku.trim();
+        let v_size = v.size.trim();
+        let v_color = v.color.trim();
+        if v_sku.is_empty()
+            || v_size.is_empty()
+            || v_color.is_empty()
+            || v.price_minor.is_some_and(|p| p < 0)
+            || !seen_skus.insert(v_sku.to_string())
+            || !seen_attrs.insert((v_size.to_lowercase(), v_color.to_lowercase()))
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid or duplicate product variant payload" })),
+            )
+                .into_response();
+        }
+    }
+
     let actor_id = match require_permission(
         &state,
         &headers,
@@ -175,8 +255,9 @@ pub(crate) async fn create_product_route(
         Err(resp) => return resp,
     };
 
+    let product_id = Uuid::now_v7();
     let row = ProductRow {
-        id: Uuid::now_v7(),
+        id: product_id,
         vendor_id: body.vendor_id,
         sku: body.sku.trim().to_string(),
         title: body.title.trim().to_string(),
@@ -185,27 +266,63 @@ pub(crate) async fn create_product_route(
         active: true,
     };
 
+    let variant_rows: Vec<ProductVariantRow> = body
+        .variants
+        .into_iter()
+        .map(|v| ProductVariantRow {
+            id: Uuid::now_v7(),
+            product_id,
+            sku: v.sku.trim().to_string(),
+            size: v.size.trim().to_string(),
+            color: v.color.trim().to_string(),
+            price_minor: v.price_minor,
+            active: true,
+        })
+        .collect();
+
+    let payload = match serde_json::to_vec(&json!({
+        "sku": row.sku,
+        "vendor_id": row.vendor_id,
+        "variant_count": variant_rows.len(),
+    })) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to serialize product audit payload");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
     let mut tx = match state.store().begin().await {
         Ok(tx) => tx,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    if tx.create_product(&row).await.is_err() {
+    if let Err(err) = tx.create_product(&row).await {
         let _ = tx.rollback().await;
-        return StatusCode::CONFLICT.into_response();
+        return map_write_error("create_product", &err);
     }
+    if !variant_rows.is_empty()
+        && let Err(err) = tx.create_product_variants(&variant_rows).await
+    {
+        let _ = tx.rollback().await;
+        return map_write_error("create_product_variants", &err);
+    }
+
     let actor_str = format!("staff:{actor_id}");
     let subject_str = format!("product:{}", row.id);
-    let payload = serde_json::to_vec(&json!({ "sku": row.sku, "vendor_id": row.vendor_id })).ok();
     let audit = AuditEvent {
         actor: &actor_str,
         action: "product.create",
         subject: Some(&subject_str),
-        payload: payload.as_deref(),
+        payload: Some(&payload),
     };
     if tx.insert_audit(&audit).await.is_err() || tx.commit().await.is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    (StatusCode::CREATED, Json(ProductView::from(row))).into_response()
+    (
+        StatusCode::CREATED,
+        Json(ProductView::from_parts(row, variant_rows)),
+    )
+        .into_response()
 }
 
 pub(crate) async fn list_products_route(
@@ -226,17 +343,142 @@ pub(crate) async fn list_products_route(
         Ok(tx) => tx,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    match tx.list_products().await {
-        Ok(rows) => {
-            let _ = tx.commit().await;
-            let views: Vec<ProductView> = rows.into_iter().map(ProductView::from).collect();
-            (StatusCode::OK, Json(views)).into_response()
-        }
-        Err(_) => {
+    let products = match tx.list_products().await {
+        Ok(rows) => rows,
+        Err(err) => {
             let _ = tx.rollback().await;
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            tracing::error!(error = %err, "failed to list products");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
+    };
+    let all_variants = match tx.list_all_product_variants().await {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to list product variants");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let _ = tx.commit().await;
+
+    let mut by_product: BTreeMap<Uuid, Vec<ProductVariantRow>> = BTreeMap::new();
+    for v in all_variants {
+        by_product.entry(v.product_id).or_default().push(v);
     }
+    let views: Vec<ProductView> = products
+        .into_iter()
+        .map(|p| {
+            let vars = by_product.remove(&p.id).unwrap_or_default();
+            ProductView::from_parts(p, vars)
+        })
+        .collect();
+    (StatusCode::OK, Json(views)).into_response()
+}
+
+pub(crate) async fn get_product_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(product_id): Path<Uuid>,
+) -> Response {
+    let user_id = match authenticate_session(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    let mut tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let product = match tx.find_product(product_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            let _ = tx.commit().await;
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to load product");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let variants = match tx.list_product_variants(product_id).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to load product variants");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let _ = tx.commit().await;
+
+    if let Err(resp) = authorize_user(
+        &state,
+        user_id,
+        Permission::CatalogRead,
+        ResourceRef::Vendor(product.vendor_id),
+    )
+    .await
+    {
+        return resp;
+    }
+
+    (
+        StatusCode::OK,
+        Json(ProductView::from_parts(product, variants)),
+    )
+        .into_response()
+}
+
+pub(crate) async fn list_product_variants_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(product_id): Path<Uuid>,
+) -> Response {
+    let user_id = match authenticate_session(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+
+    let mut tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let product = match tx.find_product(product_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            let _ = tx.commit().await;
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to load product for variants");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let variants = match tx.list_product_variants(product_id).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to list product variants");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let _ = tx.commit().await;
+
+    if let Err(resp) = authorize_user(
+        &state,
+        user_id,
+        Permission::CatalogRead,
+        ResourceRef::Vendor(product.vendor_id),
+    )
+    .await
+    {
+        return resp;
+    }
+
+    let views: Vec<ProductVariantView> =
+        variants.into_iter().map(ProductVariantView::from).collect();
+    (StatusCode::OK, Json(views)).into_response()
 }
 
 pub(crate) async fn create_warehouse_route(
@@ -269,22 +511,29 @@ pub(crate) async fn create_warehouse_route(
         code: body.code.trim().to_string(),
         name: body.name.trim().to_string(),
     };
+    let payload = match serde_json::to_vec(&json!({ "code": row.code })) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to serialize warehouse audit payload");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
     let mut tx = match state.store().begin().await {
         Ok(tx) => tx,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    if tx.create_warehouse(&row).await.is_err() {
+    if let Err(err) = tx.create_warehouse(&row).await {
         let _ = tx.rollback().await;
-        return StatusCode::CONFLICT.into_response();
+        return map_write_error("create_warehouse", &err);
     }
     let actor_str = format!("staff:{actor_id}");
     let subject_str = format!("warehouse:{}", row.id);
-    let payload = serde_json::to_vec(&json!({ "code": row.code })).ok();
     let audit = AuditEvent {
         actor: &actor_str,
         action: "warehouse.create",
         subject: Some(&subject_str),
-        payload: payload.as_deref(),
+        payload: Some(&payload),
     };
     if tx.insert_audit(&audit).await.is_err() || tx.commit().await.is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -316,8 +565,9 @@ pub(crate) async fn list_warehouses_route(
             let views: Vec<WarehouseView> = rows.into_iter().map(WarehouseView::from).collect();
             (StatusCode::OK, Json(views)).into_response()
         }
-        Err(_) => {
+        Err(err) => {
             let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to list warehouses");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
@@ -357,19 +607,26 @@ pub(crate) async fn set_inventory_route(
         .await
     {
         Ok(row) => row,
-        Err(_) => {
+        Err(err) => {
             let _ = tx.rollback().await;
-            return StatusCode::BAD_REQUEST.into_response();
+            return map_write_error("set_inventory_on_hand", &err);
+        }
+    };
+    let payload = match serde_json::to_vec(&json!({ "on_hand": level.on_hand })) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to serialize inventory audit payload");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
     let actor_str = format!("staff:{actor_id}");
     let subject_str = format!("inventory:{warehouse_id}:{product_id}");
-    let payload = serde_json::to_vec(&json!({ "on_hand": level.on_hand })).ok();
     let audit = AuditEvent {
         actor: &actor_str,
         action: "inventory.set",
         subject: Some(&subject_str),
-        payload: payload.as_deref(),
+        payload: Some(&payload),
     };
     if tx.insert_audit(&audit).await.is_err() || tx.commit().await.is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -405,8 +662,9 @@ pub(crate) async fn get_inventory_route(
             let _ = tx.commit().await;
             StatusCode::NOT_FOUND.into_response()
         }
-        Err(_) => {
+        Err(err) => {
             let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to read inventory level");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
@@ -456,19 +714,25 @@ pub(crate) async fn reserve_stock_route(
     };
     match tx.reserve_stock(&req_row).await {
         Ok(ReserveOutcome::Reserved(row)) => {
-            let actor_str = format!("staff:{actor_id}");
-            let subject_str = format!("reservation:{}", row.id);
-            let payload = serde_json::to_vec(&json!({
+            let payload = match serde_json::to_vec(&json!({
                 "warehouse_id": row.warehouse_id,
                 "product_id": row.product_id,
                 "quantity": row.quantity,
-            }))
-            .ok();
+            })) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    tracing::error!(error = %err, "failed to serialize reservation audit payload");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
+            let actor_str = format!("staff:{actor_id}");
+            let subject_str = format!("reservation:{}", row.id);
             let audit = AuditEvent {
                 actor: &actor_str,
                 action: "inventory.reserve",
                 subject: Some(&subject_str),
-                payload: payload.as_deref(),
+                payload: Some(&payload),
             };
             if tx.insert_audit(&audit).await.is_err() || tx.commit().await.is_err() {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -483,8 +747,9 @@ pub(crate) async fn reserve_stock_route(
             )
                 .into_response()
         }
-        Err(_) => {
+        Err(err) => {
             let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to reserve stock");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
@@ -495,17 +760,41 @@ pub(crate) async fn release_reservation_route(
     headers: HeaderMap,
     Path(reservation_id): Path<Uuid>,
 ) -> Response {
-    let actor_id = match require_permission(
-        &state,
-        &headers,
-        Permission::InventoryManage,
-        ResourceRef::Headquarters,
-    )
-    .await
-    {
+    let actor_id = match authenticate_session(&state, &headers).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
+
+    let mut lookup_tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let existing = match lookup_tx.find_reservation(reservation_id).await {
+        Ok(Some(row)) => {
+            let _ = lookup_tx.commit().await;
+            row
+        }
+        Ok(None) => {
+            let _ = lookup_tx.commit().await;
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(err) => {
+            let _ = lookup_tx.rollback().await;
+            tracing::error!(error = %err, "failed to look up reservation for release");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    if let Err(resp) = authorize_user(
+        &state,
+        actor_id,
+        Permission::InventoryManage,
+        ResourceRef::Warehouse(existing.warehouse_id),
+    )
+    .await
+    {
+        return resp;
+    }
 
     let mut tx = match state.store().begin().await {
         Ok(tx) => tx,
@@ -530,8 +819,9 @@ pub(crate) async fn release_reservation_route(
             let _ = tx.rollback().await;
             StatusCode::NOT_FOUND.into_response()
         }
-        Err(_) => {
+        Err(err) => {
             let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to release reservation");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
@@ -542,17 +832,41 @@ pub(crate) async fn commit_reservation_route(
     headers: HeaderMap,
     Path(reservation_id): Path<Uuid>,
 ) -> Response {
-    let actor_id = match require_permission(
-        &state,
-        &headers,
-        Permission::InventoryManage,
-        ResourceRef::Headquarters,
-    )
-    .await
-    {
+    let actor_id = match authenticate_session(&state, &headers).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
+
+    let mut lookup_tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let existing = match lookup_tx.find_reservation(reservation_id).await {
+        Ok(Some(row)) => {
+            let _ = lookup_tx.commit().await;
+            row
+        }
+        Ok(None) => {
+            let _ = lookup_tx.commit().await;
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(err) => {
+            let _ = lookup_tx.rollback().await;
+            tracing::error!(error = %err, "failed to look up reservation for commit");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    if let Err(resp) = authorize_user(
+        &state,
+        actor_id,
+        Permission::InventoryManage,
+        ResourceRef::Warehouse(existing.warehouse_id),
+    )
+    .await
+    {
+        return resp;
+    }
 
     let mut tx = match state.store().begin().await {
         Ok(tx) => tx,
@@ -577,10 +891,49 @@ pub(crate) async fn commit_reservation_route(
             let _ = tx.rollback().await;
             StatusCode::NOT_FOUND.into_response()
         }
-        Err(_) => {
+        Err(err) => {
             let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to commit reservation");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+async fn authenticate_session(state: &AppState, headers: &HeaderMap) -> Result<Uuid, Response> {
+    let raw_token =
+        token_from_headers(headers).ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?;
+    let user = load_session(state.store(), &raw_token)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED.into_response())?;
+    Ok(user.user_id)
+}
+
+async fn authorize_user(
+    state: &AppState,
+    user_id: Uuid,
+    permission: Permission,
+    resource: ResourceRef,
+) -> Result<(), Response> {
+    let scope = load_staff_scope(state.store(), user_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    let vendors: BTreeSet<Uuid> = scope.vendor_ids.into_iter().collect();
+    let warehouses: BTreeSet<Uuid> = scope.warehouse_ids.into_iter().collect();
+
+    match authorize_and_audit(
+        state.store(),
+        Some(user_id),
+        permission,
+        resource,
+        scope.headquarters,
+        &vendors,
+        &warehouses,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(KernelError::Denied) => Err(StatusCode::FORBIDDEN.into_response()),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     }
 }
 
@@ -590,32 +943,9 @@ pub(crate) async fn require_permission(
     permission: Permission,
     resource: ResourceRef,
 ) -> Result<Uuid, Response> {
-    let raw_token =
-        token_from_headers(headers).ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?;
-    let user = load_session(state.store(), &raw_token)
-        .await
-        .map_err(|_| StatusCode::UNAUTHORIZED.into_response())?;
-    let scope = load_staff_scope(state.store(), user.user_id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
-    let vendors: BTreeSet<Uuid> = scope.vendor_ids.into_iter().collect();
-    let warehouses: BTreeSet<Uuid> = scope.warehouse_ids.into_iter().collect();
-
-    match authorize_and_audit(
-        state.store(),
-        Some(user.user_id),
-        permission,
-        resource,
-        scope.headquarters,
-        &vendors,
-        &warehouses,
-    )
-    .await
-    {
-        Ok(()) => Ok(user.user_id),
-        Err(KernelError::Denied) => Err(StatusCode::FORBIDDEN.into_response()),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-    }
+    let user_id = authenticate_session(state, headers).await?;
+    authorize_user(state, user_id, permission, resource).await?;
+    Ok(user_id)
 }
 
 /// Releases every active reservation whose deadline has passed, in one transaction.
@@ -649,12 +979,12 @@ where
             "product_id": row.product_id,
             "quantity": row.quantity,
         }))
-        .ok();
+        .map_err(PersistError::serialization)?;
         let audit = AuditEvent {
             actor: "system:reservation-sweeper",
             action: "inventory.reservation_expired",
             subject: Some(&subject),
-            payload: payload.as_deref(),
+            payload: Some(&payload),
         };
         if let Err(err) = tx.insert_audit(&audit).await {
             let _ = tx.rollback().await;

@@ -75,6 +75,11 @@ pub fn router(state: AppState) -> Router {
             "/v1/products",
             post(catalog::create_product_route).get(catalog::list_products_route),
         )
+        .route("/v1/products/{id}", get(catalog::get_product_route))
+        .route(
+            "/v1/products/{id}/variants",
+            get(catalog::list_product_variants_route),
+        )
         .route(
             "/v1/catalog/warehouses",
             post(catalog::create_warehouse_route).get(catalog::list_warehouses_route),
