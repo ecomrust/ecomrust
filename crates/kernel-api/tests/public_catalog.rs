@@ -545,7 +545,7 @@ async fn get_active_product() {
         .expect("null price variant");
     let priced_id = priced["id"].as_str().expect("priced id").to_owned();
     let inherited_id = inherited["id"].as_str().expect("inherited id").to_owned();
-    let mut expected_ids = vec![priced_id.clone(), inherited_id.clone()];
+    let mut expected_ids = [priced_id.clone(), inherited_id.clone()];
     expected_ids.sort();
 
     let path = format!("/v1/store/products/{product_id}");
