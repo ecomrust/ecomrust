@@ -153,6 +153,118 @@ async fn logout_invalidates_the_cookie() {
 }
 
 #[tokio::test]
+async fn wrong_password_is_unauthorized_and_sets_no_cookie() {
+    let (store, _schema) = migrated_store().await;
+    let address = email();
+    seed_staff(&store, &address).await;
+    let response = oneshot(
+        &store,
+        "POST",
+        "/v1/session",
+        None,
+        Some(
+            &json!({
+                "email": address,
+                "password": "not the staff password",
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+
+    assert_eq!(response.status, 401, "a wrong password");
+    assert!(
+        response.set_cookie.is_none(),
+        "a failed login must not set a session cookie: {:?}",
+        response.set_cookie
+    );
+    assert!(
+        response.body.is_empty(),
+        "a failed login must not echo credentials: {}",
+        String::from_utf8_lossy(&response.body)
+    );
+}
+
+#[tokio::test]
+async fn login_leaves_the_account_with_no_role_rows() {
+    let (store, _schema) = migrated_store().await;
+    let address = email();
+    seed_staff(&store, &address).await;
+    let before: i64 = storage_postgres::sqlx::query_scalar("SELECT COUNT(*) FROM user_roles")
+        .fetch_one(store.pool())
+        .await
+        .unwrap_or_else(|e| panic!("role count before login: {e}"));
+    assert_eq!(before, 0, "seeded staff starts with no roles");
+
+    let login = oneshot(
+        &store,
+        "POST",
+        "/v1/session",
+        None,
+        Some(&json!({"email": address, "password": PASSWORD}).to_string()),
+    )
+    .await;
+    assert_eq!(login.status, 204, "login");
+
+    let after: i64 = storage_postgres::sqlx::query_scalar("SELECT COUNT(*) FROM user_roles")
+        .fetch_one(store.pool())
+        .await
+        .unwrap_or_else(|e| panic!("role count after login: {e}"));
+    assert_eq!(after, 0, "login must not insert a role row");
+}
+
+#[tokio::test]
+async fn logout_clears_the_cookie_and_a_missing_cookie_is_unauthorized() {
+    let (store, _schema) = migrated_store().await;
+    let address = email();
+    seed_staff(&store, &address).await;
+    let login = oneshot(
+        &store,
+        "POST",
+        "/v1/session",
+        None,
+        Some(&json!({"email": address, "password": PASSWORD}).to_string()),
+    )
+    .await;
+    assert_eq!(login.status, 204, "login");
+    let cookie = session_cookie(login.set_cookie.as_deref().expect("cookie"));
+
+    let gone = oneshot(&store, "DELETE", "/v1/session", Some(&cookie), None).await;
+    assert_eq!(gone.status, 204, "logout");
+    let cleared = gone
+        .set_cookie
+        .as_deref()
+        .expect("logout must clear the session cookie");
+    let lower = cleared.to_ascii_lowercase();
+    assert!(
+        lower.contains("httponly"),
+        "cleared cookie must stay HttpOnly: {cleared}"
+    );
+    assert!(
+        lower.contains("samesite=lax"),
+        "cleared cookie must stay SameSite=Lax: {cleared}"
+    );
+    assert!(
+        lower.contains("max-age=0"),
+        "cleared cookie must expire immediately: {cleared}"
+    );
+    let pair = cleared.split(';').next().expect("cookie pair");
+    assert_eq!(
+        pair.trim(),
+        "ecomrust_session=",
+        "logout must clear the cookie value: {cleared}"
+    );
+
+    let missing = oneshot(&store, "DELETE", "/v1/session", None, None).await;
+    assert_eq!(missing.status, 401, "logout without a cookie");
+    assert!(
+        missing.set_cookie.is_none(),
+        "logout without a cookie must not set one: {:?}",
+        missing.set_cookie
+    );
+}
+
+#[tokio::test]
 async fn missing_cookie_is_unauthorized_and_health_stays_public() {
     let (store, _schema) = migrated_store().await;
     let probe = oneshot(&store, "GET", "/v1/session", None, None).await;

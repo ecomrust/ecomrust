@@ -55,6 +55,23 @@ async fn deny_count(store: &storage_postgres::PgStore) -> i64 {
 }
 
 #[tokio::test]
+async fn missing_cookie_is_unauthorized_on_a_privileged_route() {
+    let (store, _schema) = migrated_store().await;
+    let denied = oneshot(&store, "GET", "/v1/vendors", None, None).await;
+    assert_eq!(
+        denied.status, 401,
+        "a privileged list without a cookie is unauthorized"
+    );
+    let health = oneshot(&store, "GET", "/health", None, None).await;
+    assert_eq!(health.status, 200, "GET /health stays public");
+    assert_eq!(
+        deny_count(&store).await,
+        0,
+        "a missing session is 401 and must not write an rbac.deny row"
+    );
+}
+
+#[tokio::test]
 async fn user_with_zero_roles_is_forbidden() {
     let (store, _schema) = migrated_store().await;
     let hq_cookie = headquarters(&store, &["vendor_employee.create"]).await;
