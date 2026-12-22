@@ -148,6 +148,12 @@ pub trait IdentityPort: Send {
         email: &str,
     ) -> impl Future<Output = Result<Option<StaffUser>, PersistError>> + Send;
 
+    /// Loads a user by id, including a disabled account.
+    fn find_user_by_id(
+        &mut self,
+        id: Uuid,
+    ) -> impl Future<Output = Result<Option<StaffUser>, PersistError>> + Send;
+
     /// Stores a session keyed by the SHA-256 digest of `raw_token`.
     ///
     /// The raw token is not written. The session row does not store permission keys.

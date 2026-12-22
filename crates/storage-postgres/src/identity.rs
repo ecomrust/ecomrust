@@ -103,6 +103,28 @@ impl IdentityPort for PgTx {
         }
     }
 
+    async fn find_user_by_id(&mut self, id: Uuid) -> Result<Option<StaffUser>, PersistError> {
+        let tx = self.tx_mut()?;
+        let row: Option<(Uuid, String, String, String)> = sqlx::query_as(
+            "SELECT id, email, password_phc, status
+             FROM users
+             WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        match row {
+            None => Ok(None),
+            Some((id, email, password_phc, status)) => Ok(Some(StaffUser {
+                id,
+                email,
+                password_phc,
+                status: parse_status(&status)?,
+            })),
+        }
+    }
+
     async fn insert_session(
         &mut self,
         id: Uuid,

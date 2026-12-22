@@ -299,6 +299,23 @@ pub(crate) mod memory {
             self.lock().assign_calls
         }
 
+        pub(crate) fn user_roles(&self) -> Vec<(Uuid, Uuid)> {
+            self.lock().user_roles.clone()
+        }
+
+        pub(crate) fn hq_users(&self) -> Vec<Uuid> {
+            self.lock().hq.clone()
+        }
+
+        pub(crate) fn vendor_bindings(&self) -> Vec<(Uuid, Uuid)> {
+            self.lock().vendor_bindings.clone()
+        }
+
+        /// Drops role bindings so the next grant read sees the removal.
+        pub(crate) fn clear_user_roles(&self, user_id: Uuid) {
+            self.lock().user_roles.retain(|(user, _)| *user != user_id);
+        }
+
         fn lock(&self) -> std::sync::MutexGuard<'_, MemState> {
             self.state
                 .lock()
@@ -419,6 +436,20 @@ pub(crate) mod memory {
                 .users
                 .iter()
                 .find(|user| user.email.eq_ignore_ascii_case(email))
+                .map(|user| StaffUser {
+                    id: user.id,
+                    email: user.email.clone(),
+                    password_phc: user.password_phc.clone(),
+                    status: user.status,
+                }))
+        }
+
+        async fn find_user_by_id(&mut self, id: Uuid) -> Result<Option<StaffUser>, PersistError> {
+            Ok(self
+                .state
+                .users
+                .iter()
+                .find(|user| user.id == id)
                 .map(|user| StaffUser {
                     id: user.id,
                     email: user.email.clone(),

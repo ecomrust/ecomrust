@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use storage_contract::UserStatus;
+use storage_contract::{IdentityPort, StorageTx, UserStatus};
 use uuid::Uuid;
 
 use crate::error::KernelError;
@@ -139,6 +139,155 @@ pub fn authorize(
     } else {
         Err(KernelError::Denied)
     }
+}
+
+/// Scope row written with `rbac.role_grant`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeBinding {
+    /// Headquarters scope.
+    Headquarters,
+    /// One vendor organization.
+    Vendor(Uuid),
+    /// One warehouse.
+    Warehouse(Uuid),
+}
+
+/// Inserts a role, its catalog key, the user binding, and `rbac.role_grant`.
+///
+/// The grant and the audit commit together. A failed audit leaves no role.
+///
+/// # Errors
+///
+/// Returns [`KernelError::Persist`] when the role name is empty or a write fails.
+#[tracing::instrument(skip(store), fields(permission = permission.as_str()))]
+pub async fn grant_role<S>(
+    store: &S,
+    user_id: Uuid,
+    role_id: Uuid,
+    role_name: &str,
+    permission: Permission,
+) -> Result<(), KernelError>
+where
+    S: storage_contract::StoragePort,
+    S::Tx: storage_contract::IdentityPort,
+{
+    if role_name.trim().is_empty() {
+        return Err(KernelError::Persist {
+            source: storage_contract::PersistError::other(std::io::Error::other(
+                "role name is empty",
+            )),
+        });
+    }
+    let mut tx = store.begin().await?;
+    tx.insert_role(role_id, role_name).await?;
+    tx.insert_role_permission(role_id, permission.as_str())
+        .await?;
+    tx.assign_user_role(user_id, role_id).await?;
+    record_grant(&mut tx, user_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Writes one scope binding and `rbac.role_grant` in the same transaction.
+///
+/// # Errors
+///
+/// Returns [`KernelError::Persist`] when the binding or the audit cannot be committed.
+#[tracing::instrument(skip(store))]
+pub async fn bind_scope<S>(store: &S, user_id: Uuid, scope: ScopeBinding) -> Result<(), KernelError>
+where
+    S: storage_contract::StoragePort,
+    S::Tx: storage_contract::IdentityPort,
+{
+    let mut tx = store.begin().await?;
+    match scope {
+        ScopeBinding::Headquarters => tx.bind_hq(user_id).await?,
+        ScopeBinding::Vendor(vendor_id) => tx.bind_vendor(user_id, vendor_id).await?,
+        ScopeBinding::Warehouse(warehouse_id) => tx.bind_warehouse(user_id, warehouse_id).await?,
+    }
+    record_grant(&mut tx, user_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Re-reads the user's status and grants, then allows or writes `rbac.deny`.
+///
+/// An allow commits nothing. A deny commits only the audit row. Scope sets are
+/// supplied by the caller because the identity port does not list them. The
+/// decision does not read a session.
+///
+/// # Errors
+///
+/// Returns [`KernelError::Denied`] after the deny audit commits.
+/// Returns [`KernelError::Persist`] when the read or the audit cannot finish.
+#[tracing::instrument(
+    skip(store, vendor_ids, warehouse_ids),
+    fields(permission = required.as_str())
+)]
+pub async fn authorize_and_audit<S>(
+    store: &S,
+    user_id: Option<Uuid>,
+    required: Permission,
+    resource: ResourceRef,
+    hq: bool,
+    vendor_ids: &BTreeSet<Uuid>,
+    warehouse_ids: &BTreeSet<Uuid>,
+) -> Result<(), KernelError>
+where
+    S: storage_contract::StoragePort,
+    S::Tx: storage_contract::IdentityPort,
+{
+    let mut tx = store.begin().await?;
+    let user = match user_id {
+        Some(id) => tx.find_user_by_id(id).await?,
+        None => None,
+    };
+    let (status, grants) = match &user {
+        Some(user) => {
+            let keys = tx.list_permission_keys(user.id).await?;
+            (user.status, grants_from_stored_keys(keys))
+        }
+        None => (UserStatus::Disabled, BTreeSet::new()),
+    };
+    let access = Access {
+        status,
+        grants,
+        hq,
+        vendor_ids: vendor_ids.clone(),
+        warehouse_ids: warehouse_ids.clone(),
+    };
+    if authorize(&access, required, resource).is_ok() {
+        tx.rollback().await?;
+        return Ok(());
+    }
+    let subject = match user_id {
+        Some(id) => id.to_string(),
+        None => "anonymous".to_string(),
+    };
+    let event = storage_contract::AuditEvent {
+        actor: &subject,
+        action: "rbac.deny",
+        subject: Some(&subject),
+        payload: None,
+    };
+    crate::audit::append_audit(&mut tx, &event).await?;
+    tx.commit().await?;
+    Err(KernelError::Denied)
+}
+
+async fn record_grant<T>(tx: &mut T, user_id: Uuid) -> Result<(), KernelError>
+where
+    T: storage_contract::StorageTx,
+{
+    let subject = user_id.to_string();
+    let event = storage_contract::AuditEvent {
+        actor: &subject,
+        action: "rbac.role_grant",
+        subject: Some(&subject),
+        payload: None,
+    };
+    crate::audit::append_audit(tx, &event).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -284,5 +433,157 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, KernelError::Denied));
+    }
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::{
+        Permission, ResourceRef, ScopeBinding, authorize_and_audit, bind_scope, grant_role,
+    };
+    use crate::error::KernelError;
+    use crate::identity::memory::{MemStore, MemUser};
+    use std::collections::BTreeSet;
+    use storage_contract::UserStatus;
+    use uuid::Uuid;
+
+    fn none() -> BTreeSet<Uuid> {
+        BTreeSet::new()
+    }
+
+    fn seed(store: &MemStore, user_id: Uuid) {
+        store.seed_user(MemUser {
+            id: user_id,
+            email: "ada@example.com".to_string(),
+            password_phc: "not-a-password".to_string(),
+            status: UserStatus::Active,
+        });
+    }
+
+    #[tokio::test]
+    async fn grant_then_allow_and_removal_denies_without_a_session() {
+        let store = MemStore::new();
+        let user_id = Uuid::now_v7();
+        seed(&store, user_id);
+        grant_role(
+            &store,
+            user_id,
+            Uuid::now_v7(),
+            "vendor-reader",
+            Permission::VendorRead,
+        )
+        .await
+        .unwrap();
+
+        authorize_and_audit(
+            &store,
+            Some(user_id),
+            Permission::VendorRead,
+            ResourceRef::Catalog,
+            false,
+            &none(),
+            &none(),
+        )
+        .await
+        .unwrap();
+
+        let audits = store.audits();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].action, "rbac.role_grant");
+        assert_eq!(
+            audits[0].subject.as_deref(),
+            Some(user_id.to_string().as_str())
+        );
+        assert!(audits[0].payload.is_none());
+        assert!(store.sessions().is_empty());
+
+        store.clear_user_roles(user_id);
+        let err = authorize_and_audit(
+            &store,
+            Some(user_id),
+            Permission::VendorRead,
+            ResourceRef::Catalog,
+            false,
+            &none(),
+            &none(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, KernelError::Denied));
+
+        let audits = store.audits();
+        assert_eq!(audits.len(), 2);
+        assert_eq!(audits[1].action, "rbac.deny");
+        assert_eq!(
+            audits[1].subject.as_deref(),
+            Some(user_id.to_string().as_str())
+        );
+        assert!(audits[1].payload.is_none());
+        assert!(store.sessions().is_empty());
+        assert!(store.user_roles().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_grant_audit_does_not_keep_the_role() {
+        let store = MemStore::new();
+        let user_id = Uuid::now_v7();
+        seed(&store, user_id);
+        store.set_fail_audit(true);
+        let err = grant_role(
+            &store,
+            user_id,
+            Uuid::now_v7(),
+            "vendor-reader",
+            Permission::VendorRead,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, KernelError::Persist { .. }));
+        assert!(store.user_roles().is_empty());
+        assert!(store.audits().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bind_scope_commits_the_grant_with_the_binding() {
+        let store = MemStore::new();
+        let user_id = Uuid::now_v7();
+        seed(&store, user_id);
+        bind_scope(&store, user_id, ScopeBinding::Headquarters)
+            .await
+            .unwrap();
+        assert_eq!(store.hq_users(), vec![user_id]);
+        assert_eq!(store.audits()[0].action, "rbac.role_grant");
+        assert!(store.audits()[0].payload.is_none());
+
+        store.set_fail_audit(true);
+        let vendor = Uuid::now_v7();
+        let err = bind_scope(&store, user_id, ScopeBinding::Vendor(vendor))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, KernelError::Persist { .. }));
+        assert_eq!(store.audits().len(), 1);
+        assert!(store.vendor_bindings().is_empty());
+    }
+
+    #[tokio::test]
+    async fn anonymous_caller_is_denied_even_with_headquarters() {
+        let store = MemStore::new();
+        let err = authorize_and_audit(
+            &store,
+            None,
+            Permission::VendorCreate,
+            ResourceRef::Catalog,
+            true,
+            &none(),
+            &none(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, KernelError::Denied));
+        let audits = store.audits();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].action, "rbac.deny");
+        assert_eq!(audits[0].subject.as_deref(), Some("anonymous"));
+        assert!(audits[0].payload.is_none());
     }
 }
