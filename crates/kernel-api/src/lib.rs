@@ -15,6 +15,7 @@ pub use catalog::{
     DEFAULT_RESERVATION_TTL_SECONDS, MAX_RESERVATION_TTL_SECONDS, sweep_expired_reservations,
 };
 mod config;
+mod drafts;
 mod health;
 mod media;
 mod openapi;
@@ -113,6 +114,19 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/orders",
             post(orders::create_order_route).get(orders::list_orders_route),
+        )
+        .route("/v1/order-drafts", post(drafts::create_draft_route))
+        .route(
+            "/v1/order-drafts/{id}",
+            get(drafts::get_draft_route).put(drafts::replace_draft_route),
+        )
+        .route(
+            "/v1/order-drafts/{id}/place",
+            post(drafts::place_draft_route),
+        )
+        .route(
+            "/v1/order-drafts/{id}/cancel",
+            post(drafts::cancel_draft_route),
         )
         .route("/v1/orders/{id}", get(orders::get_order_route))
         .route(

@@ -17,12 +17,12 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::catalog::{ORDER_RESERVATION_TTL_SECONDS, authenticate_session, authorize_user};
 
-fn error_response(status: StatusCode, message: &str) -> Response {
+pub(crate) fn error_response(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
 /// Default manual tax rate in basis points (10.00%).
-const DEFAULT_TAX_BPS: i64 = 1000;
+pub(crate) const DEFAULT_TAX_BPS: i64 = 1000;
 
 /// Request payload for `POST /v1/orders`.
 #[derive(Debug, Deserialize)]
@@ -89,6 +89,8 @@ pub struct OrderResponse {
     pub payment_ref: Option<String>,
     pub fulfillment_ref: Option<String>,
     pub idempotency_key: String,
+    /// Manual tax rate in basis points, fixed when the order is created.
+    pub tax_bps: i32,
     /// Order lines. Present on create and get responses; omitted elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lines: Option<Vec<OrderLineResponse>>,
@@ -96,7 +98,7 @@ pub struct OrderResponse {
 
 impl OrderResponse {
     /// Attaches the order's lines to this response.
-    fn with_lines(mut self, lines: Vec<OrderLineRow>) -> Self {
+    pub(crate) fn with_lines(mut self, lines: Vec<OrderLineRow>) -> Self {
         self.lines = Some(lines.into_iter().map(OrderLineResponse::from).collect());
         self
     }
@@ -148,6 +150,7 @@ impl From<OrderRow> for OrderResponse {
             payment_ref: r.payment_ref,
             fulfillment_ref: r.fulfillment_ref,
             idempotency_key: r.idempotency_key,
+            tax_bps: r.tax_bps,
             lines: None,
         }
     }
@@ -170,7 +173,7 @@ pub struct AuditRecordResponse {
     pub subject: String,
 }
 
-fn compute_manual_tax_lines(subtotal_minor: i64, tax_bps: i64) -> (i64, Value) {
+pub(crate) fn compute_manual_tax_lines(subtotal_minor: i64, tax_bps: i64) -> (i64, Value) {
     let tax_minor = subtotal_minor.saturating_mul(tax_bps) / 10_000;
     let lines = if tax_bps > 0 {
         json!([
@@ -187,7 +190,7 @@ fn compute_manual_tax_lines(subtotal_minor: i64, tax_bps: i64) -> (i64, Value) {
     (tax_minor, lines)
 }
 
-fn validate_non_empty<'a>(value: &'a str, field: &str) -> Result<&'a str, Response> {
+pub(crate) fn validate_non_empty<'a>(value: &'a str, field: &str) -> Result<&'a str, Response> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(error_response(
