@@ -64,10 +64,54 @@ pub async fn dispatch_outbox(store: &PgStore) -> Result<DispatchReport, PersistE
         publish_tx.commit().await?;
     }
 
+    retry_due_deliveries(store).await?;
+
     Ok(DispatchReport {
         notified: claimed.len(),
         notifier: "log",
     })
+}
+
+/// Runs [`dispatch_outbox`] until the process exits.
+pub async fn run_outbox_worker(store: PgStore) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        ticker.tick().await;
+        if let Err(err) = dispatch_outbox(&store).await {
+            tracing::warn!(error = %err, "outbox dispatch failed");
+        }
+    }
+}
+
+async fn retry_due_deliveries(store: &PgStore) -> Result<(), PersistError> {
+    let mut tx = store.begin().await?;
+    let deliveries = tx.list_webhook_deliveries().await?;
+    let endpoints = tx.list_webhook_endpoints().await?;
+    let events = tx.list_outbox_events().await?;
+    tx.commit().await?;
+    let now = time::OffsetDateTime::now_utc();
+    for delivery in deliveries {
+        if delivery.status != "pending" {
+            continue;
+        }
+        let Some(next_retry_at) = delivery.next_retry_at else {
+            continue;
+        };
+        if next_retry_at > now {
+            continue;
+        }
+        let Some(endpoint) = endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == delivery.endpoint_id && !endpoint.disabled)
+        else {
+            continue;
+        };
+        let Some(event) = events.iter().find(|event| event.id == delivery.event_id) else {
+            continue;
+        };
+        deliver_one(store, endpoint, event).await?;
+    }
+    Ok(())
 }
 
 async fn deliver_one(
@@ -128,16 +172,12 @@ async fn deliver_one(
             delivery.next_retry_at = None;
         }
         Ok(response) => {
-            delivery.status = "pending".to_owned();
             delivery.last_http_status = Some(i32::from(response.status().as_u16()));
-            delivery.next_retry_at =
-                Some(time::OffsetDateTime::now_utc() + time::Duration::seconds(1));
+            schedule_retry(&mut delivery);
         }
         Err(_) => {
-            delivery.status = "pending".to_owned();
             delivery.last_http_status = None;
-            delivery.next_retry_at =
-                Some(time::OffsetDateTime::now_utc() + time::Duration::seconds(1));
+            schedule_retry(&mut delivery);
         }
     }
 
@@ -145,6 +185,24 @@ async fn deliver_one(
     update_tx.update_webhook_delivery(&delivery).await?;
     update_tx.commit().await?;
     Ok(())
+}
+
+fn schedule_retry(delivery: &mut WebhookDeliveryRow) {
+    if delivery.attempt >= 6 {
+        delivery.status = "failed".to_owned();
+        delivery.next_retry_at = None;
+        return;
+    }
+    let seconds = match delivery.attempt {
+        1 => 1,
+        2 => 5,
+        3 => 30,
+        4 => 120,
+        _ => 600,
+    };
+    delivery.status = "pending".to_owned();
+    delivery.next_retry_at =
+        Some(time::OffsetDateTime::now_utc() + time::Duration::seconds(seconds));
 }
 
 fn sign(secret: &str, timestamp: &str, body: &str) -> String {

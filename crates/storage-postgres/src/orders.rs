@@ -682,6 +682,18 @@ impl OrderOutboxPort for PgTx {
             .collect())
     }
 
+    async fn mark_webhook_delivery_due(&mut self, delivery_id: Uuid) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query(
+            "UPDATE webhook_deliveries SET next_retry_at = now() - interval '1 second' WHERE id = $1",
+        )
+        .bind(delivery_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(())
+    }
+
     async fn list_audit_records(
         &mut self,
         limit: i64,

@@ -18,7 +18,7 @@ mod config;
 mod drafts;
 mod health;
 mod media;
-mod notify;
+pub(crate) mod notify;
 mod openapi;
 mod orders;
 mod plugins;
@@ -28,7 +28,7 @@ mod webhooks;
 
 pub use config::{Config, ConfigError};
 pub use health::{AppState, HealthStatus, health};
-pub use notify::{DispatchReport, dispatch_outbox};
+pub use notify::{DispatchReport, dispatch_outbox, run_outbox_worker};
 
 use std::time::Duration;
 
@@ -200,6 +200,7 @@ pub async fn build_app(config: &Config) -> Result<Router, anyhow::Error> {
         .await
         .map_err(|e| anyhow::anyhow!("store connect failed: {e}"))?;
     tokio::spawn(catalog::run_reservation_sweeper(store.clone()));
+    tokio::spawn(notify::run_outbox_worker(store.clone()));
     Ok(router(
         AppState::new(store)
             .with_secure_session_cookie(config.session_cookie_secure())

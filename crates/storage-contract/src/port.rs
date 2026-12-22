@@ -1118,6 +1118,12 @@ pub trait OrderOutboxPort {
         &mut self,
     ) -> impl Future<Output = Result<Vec<WebhookDeliveryRow>, PersistError>> + Send;
 
+    /// Moves one delivery's next retry into the past so a test can dispatch again.
+    fn mark_webhook_delivery_due(
+        &mut self,
+        delivery_id: Uuid,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
     /// Lists recent audit events ordered by creation time descending.
     fn list_audit_records(
         &mut self,
