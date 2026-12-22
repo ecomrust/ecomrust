@@ -44,6 +44,10 @@ async fn openapi_spec_is_valid_3_1_and_lists_all_mounted_paths() {
         "/v1/products/{id}/media",
         "/v1/products/{id}/media/{media_id}",
         "/v1/products/{id}/media/{media_id}/content",
+        "/v1/store/products",
+        "/v1/store/products/{id}",
+        "/v1/store/products/{id}/media",
+        "/v1/store/products/{id}/media/{media_id}/content",
         "/v1/catalog/warehouses",
         "/v1/inventory/{warehouse_id}/{product_id}",
         "/v1/reservations",
@@ -83,6 +87,11 @@ async fn openapi_spec_is_valid_3_1_and_lists_all_mounted_paths() {
             "OpenAPI spec must document mounted route {path}"
         );
     }
+
+    assert!(
+        !doc["paths"]["/v1/store/products/{id}/media/{media_id}"].is_object(),
+        "OpenAPI spec must not document a public single-media metadata route"
+    );
 
     let fulfill_summary = doc["paths"]["/v1/orders/{id}/fulfill"]["post"]["summary"]
         .as_str()
