@@ -1,9 +1,9 @@
 //! HTTP API composition root for the ecomrust kernel.
 //!
-//! `GET /health` stays public. Staff sign-in, the session probe, and sign-out
-//! are `POST`, `GET`, and `DELETE` `/v1/session`. Vendor and warehouse routes
-//! authorize the current grants before they read or write. OpenAPI and
-//! `/metrics` stay out.
+//! `GET /health` and `GET /v1/store/products` stay public. Staff sign-in, the
+//! session probe, and sign-out are `POST`, `GET`, and `DELETE` `/v1/session`.
+//! Vendor and warehouse routes authorize the current grants before they read or
+//! write. OpenAPI and `/metrics` stay out.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -25,6 +25,7 @@ mod payment;
 mod plugins;
 mod promotions;
 mod session;
+mod store;
 mod webhooks;
 
 pub use config::{Config, ConfigError};
@@ -49,7 +50,7 @@ const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum request handling timeout before returning `408 Request Timeout`.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Builds the Axum router: public health, staff session, and scoped staff routes.
+/// Builds the Axum router: public health, the public product list, staff session, and scoped staff routes.
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -78,6 +79,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/users/{id}/roles", delete(admin::clear_roles))
         .route("/v1/plugins", get(plugins::list_plugins_route))
+        .route("/v1/store/products", get(store::list_public_products_route))
         .route(
             "/v1/products",
             post(catalog::create_product_route).get(catalog::list_products_route),

@@ -1,0 +1,112 @@
+//! Unauthenticated storefront catalog reads.
+
+use std::collections::BTreeMap;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::Serialize;
+use storage_contract::{
+    CatalogInventoryPort, ProductRow, ProductVariantRow, StoragePort, StorageTx,
+};
+use uuid::Uuid;
+
+use crate::health::AppState;
+
+/// Public variant JSON. `price_minor` is the variant price when set, otherwise the product price.
+#[derive(Debug, Serialize)]
+pub(crate) struct PublicVariantView {
+    id: Uuid,
+    size: String,
+    color: String,
+    price_minor: i64,
+}
+
+/// Public product JSON. Staff fields `sku` and `active` are omitted.
+#[derive(Debug, Serialize)]
+pub(crate) struct PublicProductView {
+    id: Uuid,
+    vendor_id: Uuid,
+    title: String,
+    currency: String,
+    price_minor: i64,
+    variants: Vec<PublicVariantView>,
+}
+
+/// `GET /v1/store/products` — every active product, with no session check.
+pub(crate) async fn list_public_products_route(State(state): State<AppState>) -> Response {
+    let mut tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let products = match tx.list_products().await {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to list public products");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let all_variants = match tx.list_all_product_variants().await {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            tracing::error!(error = %err, "failed to list public product variants");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let _ = tx.commit().await;
+
+    (
+        StatusCode::OK,
+        Json(public_products(products, all_variants)),
+    )
+        .into_response()
+}
+
+fn public_products(
+    products: Vec<ProductRow>,
+    variants: Vec<ProductVariantRow>,
+) -> Vec<PublicProductView> {
+    let mut by_product: BTreeMap<Uuid, Vec<ProductVariantRow>> = BTreeMap::new();
+    for variant in variants {
+        if variant.active {
+            by_product
+                .entry(variant.product_id)
+                .or_default()
+                .push(variant);
+        }
+    }
+
+    let mut active: Vec<ProductRow> = products
+        .into_iter()
+        .filter(|product| product.active)
+        .collect();
+    active.sort_by(|left, right| left.title.cmp(&right.title).then(left.id.cmp(&right.id)));
+
+    active
+        .into_iter()
+        .map(|product| {
+            let mut rows = by_product.remove(&product.id).unwrap_or_default();
+            rows.sort_by_key(|variant| variant.id);
+            let product_price = product.price_minor;
+            PublicProductView {
+                id: product.id,
+                vendor_id: product.vendor_id,
+                title: product.title,
+                currency: product.currency,
+                price_minor: product.price_minor,
+                variants: rows
+                    .into_iter()
+                    .map(|variant| PublicVariantView {
+                        id: variant.id,
+                        size: variant.size,
+                        color: variant.color,
+                        price_minor: variant.price_minor.unwrap_or(product_price),
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
