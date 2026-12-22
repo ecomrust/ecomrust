@@ -470,4 +470,43 @@ async fn line_fulfillment_columns_round_trip_and_backfill_only_fulfilled_orders(
     StorageTx::rollback(tx)
         .await
         .unwrap_or_else(|e| panic!("rollback backfill read: {e}"));
+
+    let (draft_order, draft_line) = seed_line_order(&store, None).await;
+    let (cancelled_order, cancelled_line) =
+        seed_line_order(&store, Some(("cancelled", None))).await;
+
+    sqlx::query(
+        "UPDATE order_lines \
+         SET fulfillment_state = 'fulfilled', \
+             fulfillment_ref = orders.fulfillment_ref, \
+             fulfilled_at = orders.updated_at \
+         FROM orders \
+         WHERE order_lines.order_id = orders.id \
+           AND orders.state = 'fulfilled'",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap_or_else(|e| panic!("backfill open states: {e}"));
+
+    let mut tx = StoragePort::begin(&store)
+        .await
+        .unwrap_or_else(|e| panic!("begin open-state read: {e}"));
+    let draft_lines = OrderOutboxPort::list_order_lines(&mut tx, draft_order.id)
+        .await
+        .unwrap_or_else(|e| panic!("list draft lines: {e}"));
+    assert_eq!(draft_lines[0].id, draft_line.id);
+    assert_eq!(draft_lines[0].fulfillment_state, "open");
+    assert_eq!(draft_lines[0].fulfillment_ref, None);
+    assert_eq!(draft_lines[0].fulfilled_at, None);
+
+    let cancelled_lines = OrderOutboxPort::list_order_lines(&mut tx, cancelled_order.id)
+        .await
+        .unwrap_or_else(|e| panic!("list cancelled lines: {e}"));
+    assert_eq!(cancelled_lines[0].id, cancelled_line.id);
+    assert_eq!(cancelled_lines[0].fulfillment_state, "open");
+    assert_eq!(cancelled_lines[0].fulfillment_ref, None);
+    assert_eq!(cancelled_lines[0].fulfilled_at, None);
+    StorageTx::rollback(tx)
+        .await
+        .unwrap_or_else(|e| panic!("rollback open-state read: {e}"));
 }

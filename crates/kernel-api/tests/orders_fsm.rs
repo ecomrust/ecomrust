@@ -3539,3 +3539,407 @@ async fn warehouse_staff_compatibility_fulfill_only_when_every_open_line_is_boun
         "fulfilled"
     );
 }
+
+#[tokio::test]
+async fn order_read_returns_line_fulfillment_ref_and_fulfilled_at() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Read Fields Vendor").await;
+    let other_vendor = create_vendor(&store, &cookie, "Read Fields Other Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-RF-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-RF-002", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-read-fields-1",
+        "place-read-fields-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+
+    let fulfill = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-READ-FIELDS",
+        json!([line_a]),
+        "read-fields-1",
+    )
+    .await;
+    assert_eq!(
+        fulfill.status, 200,
+        "named line must fulfill before the read"
+    );
+
+    let fetched = read_order_as_hq(&store, &cookie, &order_id).await;
+    let named = line_by_warehouse(&fetched, &warehouse_a);
+    assert_eq!(named["fulfillment_state"], "fulfilled");
+    assert_eq!(named["fulfillment_ref"], "MANUAL-READ-FIELDS");
+    assert!(
+        named["fulfilled_at"].as_str().is_some(),
+        "order read returns fulfilled_at on the closed line"
+    );
+    let sibling = line_by_warehouse(&fetched, &warehouse_b);
+    assert_eq!(sibling["fulfillment_state"], "open");
+    assert!(sibling["fulfillment_ref"].is_null());
+    assert!(sibling["fulfilled_at"].is_null());
+
+    let reader = vendor_staff_cookie(&store, &cookie, vendor, &["order.read"]).await;
+    let own_read = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/orders/{order_id}"),
+        Some(&reader),
+        None,
+    )
+    .await;
+    assert_eq!(
+        own_read.status, 200,
+        "vendor staff with order.read can read the order"
+    );
+    let own: Value = serde_json::from_slice(&own_read.body).expect("vendor read json");
+    assert_eq!(
+        line_by_warehouse(&own, &warehouse_a)["fulfillment_ref"],
+        "MANUAL-READ-FIELDS"
+    );
+
+    let outsider = vendor_staff_cookie(&store, &cookie, other_vendor, &["order.read"]).await;
+    let denied = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/orders/{order_id}"),
+        Some(&outsider),
+        None,
+    )
+    .await;
+    assert_eq!(
+        denied.status, 403,
+        "order read stays scoped to the stored vendor"
+    );
+}
+
+#[tokio::test]
+async fn line_from_another_order_returns_422_and_changes_neither_order() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Foreign Line Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-FO-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-FO-002", 8).await;
+
+    let (order_a, paid_a) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-foreign-a",
+        "place-foreign-a",
+        json!([{"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1}]),
+    )
+    .await;
+    let (order_b, paid_b) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-foreign-b",
+        "place-foreign-b",
+        json!([{"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}]),
+    )
+    .await;
+    let line_b = paid_b["lines"][0]["id"]
+        .as_str()
+        .expect("order b line")
+        .to_owned();
+
+    let rejected = post_fulfillments(
+        &store,
+        &cookie,
+        &order_a,
+        "MANUAL-FOREIGN",
+        json!([line_b]),
+        "foreign-line-1",
+    )
+    .await;
+    assert_eq!(
+        rejected.status, 422,
+        "a line that belongs to another order must be rejected"
+    );
+
+    let after_a = read_order_as_hq(&store, &cookie, &order_a).await;
+    let after_b = read_order_as_hq(&store, &cookie, &order_b).await;
+    assert_eq!(after_a["state"], "paid");
+    assert_eq!(after_b["state"], "paid");
+    assert_eq!(after_a["lines"][0]["fulfillment_state"], "open");
+    assert_eq!(after_b["lines"][0]["fulfillment_state"], "open");
+    assert_eq!(after_a["lines"][0]["id"], paid_a["lines"][0]["id"]);
+}
+
+#[tokio::test]
+async fn replay_accepts_the_same_two_line_set_in_reverse_order() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Reverse Replay Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-RR-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-RR-002", 8).await;
+    let (product_c, warehouse_c) = seed_catalog(&store, &cookie, vendor, "SKU-RR-003", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-reverse-replay-1",
+        "place-reverse-replay-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1},
+            {"product_id": product_c, "warehouse_id": warehouse_c, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+    let line_b = line_by_warehouse(&paid, &warehouse_b)["id"]
+        .as_str()
+        .expect("line b")
+        .to_owned();
+    let line_c = line_by_warehouse(&paid, &warehouse_c)["id"]
+        .as_str()
+        .expect("line c")
+        .to_owned();
+
+    let first = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-REVERSE",
+        json!([line_a, line_b]),
+        "reverse-replay-1",
+    )
+    .await;
+    assert_eq!(first.status, 200, "the first two-line fulfill must succeed");
+
+    let reversed = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-REVERSE",
+        json!([line_b, line_a]),
+        "reverse-replay-1",
+    )
+    .await;
+    assert_eq!(
+        reversed.status, 200,
+        "the same line set in reverse order must replay"
+    );
+    let replayed: Value = serde_json::from_slice(&reversed.body).expect("replay json");
+    assert_eq!(replayed["state"], "paid");
+    assert_eq!(
+        line_by_warehouse(&replayed, &warehouse_a)["fulfillment_state"],
+        "fulfilled"
+    );
+    assert_eq!(
+        line_by_warehouse(&replayed, &warehouse_b)["fulfillment_state"],
+        "fulfilled"
+    );
+    assert_eq!(
+        line_by_warehouse(&replayed, &warehouse_c)["fulfillment_state"],
+        "open"
+    );
+
+    let changed = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-REVERSE",
+        json!([line_a, line_c]),
+        "reverse-replay-1",
+    )
+    .await;
+    assert_eq!(
+        changed.status, 409,
+        "the same key with a different line set must conflict"
+    );
+    let after = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(
+        line_by_warehouse(&after, &warehouse_c)["fulfillment_state"],
+        "open"
+    );
+}
+
+#[tokio::test]
+async fn warehouse_staff_mixed_lines_return_403_and_change_no_line() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Mixed Warehouse Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-MX-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-MX-002", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-mixed-wh-1",
+        "place-mixed-wh-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+    let line_b = line_by_warehouse(&paid, &warehouse_b)["id"]
+        .as_str()
+        .expect("line b")
+        .to_owned();
+    let staff_a = warehouse_staff_cookie(
+        &store,
+        &cookie,
+        &warehouse_a,
+        &["order.write", "order.read"],
+    )
+    .await;
+
+    let mixed = post_fulfillments(
+        &store,
+        &staff_a,
+        &order_id,
+        "MANUAL-MIXED",
+        json!([line_a, line_b]),
+        "mixed-wh-1",
+    )
+    .await;
+    assert_eq!(
+        mixed.status, 403,
+        "a request that names a line outside the warehouse binding must be forbidden"
+    );
+    let after = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(after["state"], "paid");
+    assert_eq!(
+        line_by_warehouse(&after, &warehouse_a)["fulfillment_state"],
+        "open"
+    );
+    assert_eq!(
+        line_by_warehouse(&after, &warehouse_b)["fulfillment_state"],
+        "open"
+    );
+}
+
+#[tokio::test]
+async fn staff_without_order_write_cannot_fulfill_a_named_line() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "No Write Fulfill Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-NW-001", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-no-write-1",
+        "place-no-write-1",
+        json!([{"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1}]),
+    )
+    .await;
+    let line_a = paid["lines"][0]["id"].as_str().expect("line").to_owned();
+    let reader = vendor_staff_cookie(&store, &cookie, vendor, &["order.read"]).await;
+
+    let denied = post_fulfillments(
+        &store,
+        &reader,
+        &order_id,
+        "MANUAL-NO-WRITE",
+        json!([line_a]),
+        "no-write-1",
+    )
+    .await;
+    assert_eq!(
+        denied.status, 403,
+        "fulfillment requires the order.write grant"
+    );
+    let after = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(after["state"], "paid");
+    assert_eq!(after["lines"][0]["fulfillment_state"], "open");
+}
+
+#[tokio::test]
+async fn empty_required_fulfillment_fields_return_400_and_leave_lines_open() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Empty Field Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-EF-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-EF-002", 8).await;
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-empty-fields-1",
+        "place-empty-fields-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+
+    let empty_lines = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-EMPTY-LINES",
+        json!([]),
+        "empty-fields-lines",
+    )
+    .await;
+    assert_eq!(empty_lines.status, 400, "empty line_ids must return 400");
+
+    let empty_ref = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "",
+        json!([line_a]),
+        "empty-fields-ref",
+    )
+    .await;
+    assert_eq!(
+        empty_ref.status, 400,
+        "empty fulfillment_ref must return 400"
+    );
+
+    let empty_key = post_fulfillments(
+        &store,
+        &cookie,
+        &order_id,
+        "MANUAL-EMPTY-KEY",
+        json!([line_a]),
+        "",
+    )
+    .await;
+    assert_eq!(
+        empty_key.status, 400,
+        "empty idempotency_key must return 400"
+    );
+
+    let after = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(after["state"], "paid");
+    assert_eq!(
+        line_by_warehouse(&after, &warehouse_a)["fulfillment_state"],
+        "open"
+    );
+    assert_eq!(
+        line_by_warehouse(&after, &warehouse_b)["fulfillment_state"],
+        "open"
+    );
+}
