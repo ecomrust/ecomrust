@@ -12,7 +12,7 @@ pub(crate) fn router() -> Router<AppState> {
 }
 
 async fn openapi_spec() -> Json<Value> {
-    Json(json!({
+    let mut doc = json!({
         "openapi": "3.1.0",
         "info": {
             "title": "ecomrust kernel API",
@@ -131,5 +131,71 @@ async fn openapi_spec() -> Json<Value> {
                 "delete": { "summary": "Remove an installed plugin without restarting the kernel" }
             }
         }
-    }))
+    });
+    if let (Some(paths), Value::Object(media)) =
+        (doc["paths"].as_object_mut(), product_media_paths())
+    {
+        paths.extend(media);
+    }
+    Json(doc)
+}
+
+/// Product media paths. Built apart from the main document so the `json!` macro
+/// stays within its recursion limit.
+fn product_media_paths() -> Value {
+    json!({
+            "/v1/products/{id}/media": {
+                "post": {
+                    "summary": "Attach product media (raw bytes, base64 JSON, or metadata-only JSON). Requires catalog.write on the product vendor. Metadata rows store content_type, byte_size, and a lowercase SHA-256 checksum. Price and inventory are not changed. No idempotency key.",
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["content_type"],
+                                    "properties": {
+                                        "content_type": { "type": "string" },
+                                        "content_base64": { "type": "string", "description": "Bytes to store. Omit for metadata-only attach." },
+                                        "storage_key": { "type": "string", "description": "Relative key of bytes already stored (metadata-only attach)." },
+                                        "checksum": { "type": "string", "description": "Lowercase SHA-256 hex (metadata-only attach)." },
+                                        "byte_size": { "type": "integer", "description": "Exact byte length (metadata-only attach)." }
+                                    },
+                                    "additionalProperties": false
+                                }
+                            },
+                            "*/*": { "schema": { "type": "string", "format": "binary", "description": "Raw media bytes. Any non-JSON Content-Type sets content_type." } }
+                        }
+                    },
+                    "responses": {
+                        "201": { "description": "Media metadata created" },
+                        "400": { "description": "Invalid content type, storage key, checksum, or body" },
+                        "403": { "description": "Caller lacks catalog.write on the product vendor" },
+                        "404": { "description": "Product not found" },
+                        "413": { "description": "Body exceeds the 2 MiB limit" },
+                        "422": { "description": "Stored bytes do not match checksum or byte_size" },
+                        "503": { "description": "Media storage is not configured" }
+                    }
+                },
+                "get": {
+                    "summary": "List media metadata for a product. Requires catalog.read on the product vendor. An empty list is returned when the product has no media."
+                }
+            },
+            "/v1/products/{id}/media/{media_id}": {
+                "get": {
+                    "summary": "Get one media metadata row. Requires catalog.read on the product vendor. A media id that belongs to another product returns 404."
+                }
+            },
+            "/v1/products/{id}/media/{media_id}/content": {
+                "get": {
+                    "summary": "Download the stored media bytes. Requires catalog.read on the product vendor. Returns the stored Content-Type with X-Content-Type-Options nosniff. A missing file returns 404.",
+                    "responses": {
+                        "200": {
+                            "description": "Stored media bytes",
+                            "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }
+                        },
+                        "404": { "description": "Media not found, or its bytes are missing" }
+                    }
+                }
+            }
+    })
 }
