@@ -106,10 +106,25 @@ pub struct Access {
 pub enum ResourceRef {
     /// The catalog key is enough; no organization id is required.
     Catalog,
+    /// The catalog key plus headquarters scope. A vendor or warehouse binding is not enough.
+    Headquarters,
     /// A vendor organization.
     Vendor(Uuid),
     /// A warehouse.
     Warehouse(Uuid),
+}
+
+/// Where a newly hired staff account is bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaffPlacement {
+    /// Headquarters scope.
+    Headquarters,
+    /// One vendor organization.
+    Vendor(Uuid),
+    /// One warehouse.
+    Warehouse(Uuid),
+    /// No organization binding.
+    Unscoped,
 }
 
 /// Decides whether `required` may be used on `resource`.
@@ -117,7 +132,7 @@ pub enum ResourceRef {
 /// Order: a disabled account denies, a missing catalog key denies, then the
 /// resource scope is checked. Headquarters allows a vendor or warehouse id
 /// the caller is not bound to only after the catalog key matches.
-#[must_use]
+#[must_use = "an authorization decision must be handled"]
 pub fn authorize(
     access: &Access,
     required: Permission,
@@ -131,6 +146,7 @@ pub fn authorize(
     }
     let allowed = match resource {
         ResourceRef::Catalog => true,
+        ResourceRef::Headquarters => access.hq,
         ResourceRef::Vendor(id) => access.hq || access.vendor_ids.contains(&id),
         ResourceRef::Warehouse(id) => access.hq || access.warehouse_ids.contains(&id),
     };
@@ -205,6 +221,143 @@ where
         ScopeBinding::Vendor(vendor_id) => tx.bind_vendor(user_id, vendor_id).await?,
         ScopeBinding::Warehouse(warehouse_id) => tx.bind_warehouse(user_id, warehouse_id).await?,
     }
+    record_grant(&mut tx, user_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Creates a staff account, binds `placement`, and stores `permission_keys` on one role.
+///
+/// The password is hashed before the transaction starts. The hash is stored as a PHC
+/// string and is not written to the audit row. Unknown keys are stored and do not
+/// become catalog grants. An empty key list creates the account with no role.
+///
+/// # Errors
+///
+/// Returns [`KernelError::Persist`] when the password cannot be hashed or a write fails.
+#[tracing::instrument(skip(store, password, permission_keys))]
+pub async fn hire_staff<S>(
+    store: &S,
+    email: &str,
+    password: &str,
+    placement: StaffPlacement,
+    permission_keys: &[String],
+) -> Result<Uuid, KernelError>
+where
+    S: storage_contract::StoragePort,
+    S::Tx: storage_contract::IdentityPort,
+{
+    let phc = auth_email::hash_password(password).map_err(|_| KernelError::Persist {
+        source: storage_contract::PersistError::other(std::io::Error::other(
+            "password could not be hashed",
+        )),
+    })?;
+    let user_id = Uuid::now_v7();
+    let mut tx = store.begin().await?;
+    tx.insert_user(user_id, email, &phc, UserStatus::Active)
+        .await?;
+    match placement {
+        StaffPlacement::Headquarters => tx.bind_hq(user_id).await?,
+        StaffPlacement::Vendor(vendor_id) => tx.bind_vendor(user_id, vendor_id).await?,
+        StaffPlacement::Warehouse(warehouse_id) => tx.bind_warehouse(user_id, warehouse_id).await?,
+        StaffPlacement::Unscoped => {}
+    }
+    if !permission_keys.is_empty() {
+        let role_id = Uuid::now_v7();
+        let role_name = format!("staff-{role_id}");
+        tx.insert_role(role_id, &role_name).await?;
+        let mut seen = BTreeSet::new();
+        for key in permission_keys {
+            if seen.insert(key.clone()) {
+                tx.insert_role_permission(role_id, key).await?;
+            }
+        }
+        tx.assign_user_role(user_id, role_id).await?;
+    }
+    record_grant(&mut tx, user_id).await?;
+    tx.commit().await?;
+    Ok(user_id)
+}
+
+/// Inserts one brand and one vendor in the same transaction.
+///
+/// # Errors
+///
+/// Returns [`KernelError::Persist`] when the name is empty or a write fails.
+#[tracing::instrument(skip(store))]
+pub async fn open_vendor<S>(store: &S, name: &str) -> Result<Uuid, KernelError>
+where
+    S: storage_contract::StoragePort,
+    S::Tx: storage_contract::IdentityPort,
+{
+    let brand_id = Uuid::now_v7();
+    let vendor_id = Uuid::now_v7();
+    let mut tx = store.begin().await?;
+    tx.insert_brand(brand_id, name).await?;
+    tx.insert_vendor(vendor_id, brand_id, name).await?;
+    tx.commit().await?;
+    Ok(vendor_id)
+}
+
+/// Inserts a vendor group under `vendor_id`.
+///
+/// # Errors
+///
+/// Returns [`KernelError::Persist`] when the name is empty or a write fails.
+#[tracing::instrument(skip(store))]
+pub async fn open_vendor_group<S>(
+    store: &S,
+    vendor_id: Uuid,
+    name: &str,
+) -> Result<Uuid, KernelError>
+where
+    S: storage_contract::StoragePort,
+    S::Tx: storage_contract::IdentityPort,
+{
+    let group_id = Uuid::now_v7();
+    let mut tx = store.begin().await?;
+    tx.insert_vendor_group(group_id, vendor_id, name).await?;
+    tx.commit().await?;
+    Ok(group_id)
+}
+
+/// Inserts a brand, a vendor, and a warehouse so the warehouse has an owner.
+///
+/// # Errors
+///
+/// Returns [`KernelError::Persist`] when the name is empty or a write fails.
+#[tracing::instrument(skip(store))]
+pub async fn open_warehouse<S>(store: &S, name: &str) -> Result<Uuid, KernelError>
+where
+    S: storage_contract::StoragePort,
+    S::Tx: storage_contract::IdentityPort,
+{
+    let brand_id = Uuid::now_v7();
+    let vendor_id = Uuid::now_v7();
+    let warehouse_id = Uuid::now_v7();
+    let mut tx = store.begin().await?;
+    tx.insert_brand(brand_id, name).await?;
+    tx.insert_vendor(vendor_id, brand_id, name).await?;
+    tx.insert_warehouse(warehouse_id, vendor_id, name).await?;
+    tx.commit().await?;
+    Ok(warehouse_id)
+}
+
+/// Removes the user's role assignments and records `rbac.role_grant`.
+///
+/// The user's session stays live. The next authorization reads the empty grant set.
+///
+/// # Errors
+///
+/// Returns [`KernelError::Persist`] when the delete or the audit cannot be committed.
+#[tracing::instrument(skip(store))]
+pub async fn clear_staff_roles<S>(store: &S, user_id: Uuid) -> Result<(), KernelError>
+where
+    S: storage_contract::StoragePort,
+    S::Tx: storage_contract::IdentityPort,
+{
+    let mut tx = store.begin().await?;
+    tx.clear_user_roles(user_id).await?;
     record_grant(&mut tx, user_id).await?;
     tx.commit().await?;
     Ok(())
@@ -345,6 +498,16 @@ mod tests {
         caller.hq = true;
         let err = authorize(&caller, Permission::VendorRead, ResourceRef::Catalog).unwrap_err();
         assert!(matches!(err, KernelError::Denied));
+    }
+
+    #[test]
+    fn headquarters_resource_requires_headquarters_scope() {
+        let mut caller = access(BTreeSet::from([Permission::VendorCreate]));
+        let err =
+            authorize(&caller, Permission::VendorCreate, ResourceRef::Headquarters).unwrap_err();
+        assert!(matches!(err, KernelError::Denied));
+        caller.hq = true;
+        assert!(authorize(&caller, Permission::VendorCreate, ResourceRef::Headquarters).is_ok());
     }
 
     #[test]

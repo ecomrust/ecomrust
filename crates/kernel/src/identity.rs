@@ -607,6 +607,11 @@ pub(crate) mod memory {
             Ok(())
         }
 
+        async fn clear_user_roles(&mut self, user_id: Uuid) -> Result<(), PersistError> {
+            self.state.user_roles.retain(|(user, _)| *user != user_id);
+            Ok(())
+        }
+
         async fn bind_hq(&mut self, user_id: Uuid) -> Result<(), PersistError> {
             self.state.hq.push(user_id);
             Ok(())

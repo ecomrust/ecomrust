@@ -215,6 +215,15 @@ pub trait IdentityPort: Send {
         role_id: Uuid,
     ) -> impl Future<Output = Result<(), PersistError>> + Send;
 
+    /// Removes every role assignment for `user_id`.
+    ///
+    /// The next permission read sees no grants from those roles. Role rows
+    /// themselves stay.
+    fn clear_user_roles(
+        &mut self,
+        user_id: Uuid,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
     /// Grants headquarters scope to a user.
     fn bind_hq(&mut self, user_id: Uuid) -> impl Future<Output = Result<(), PersistError>> + Send;
 

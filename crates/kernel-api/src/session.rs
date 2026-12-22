@@ -40,7 +40,10 @@ pub async fn login_route(State(state): State<AppState>, Json(body): Json<LoginBo
     match login(state.store(), &body.email, &body.password).await {
         Ok(issued) => with_cookie(
             StatusCode::NO_CONTENT,
-            session_cookie(&encode_hex(issued.as_bytes()), state.session_cookie_secure()),
+            session_cookie(
+                &encode_hex(issued.as_bytes()),
+                state.session_cookie_secure(),
+            ),
         ),
         Err(err) if err.is_invalid_credentials() => empty(StatusCode::UNAUTHORIZED),
         Err(_) => {
@@ -135,7 +138,7 @@ fn empty(status: StatusCode) -> Response {
     response
 }
 
-fn token_from_headers(headers: &HeaderMap) -> Option<Vec<u8>> {
+pub(crate) fn token_from_headers(headers: &HeaderMap) -> Option<Vec<u8>> {
     let raw = headers.get(COOKIE)?.to_str().ok()?;
     for part in raw.split(';') {
         let Ok(parsed) = Cookie::parse(part.trim()) else {

@@ -271,6 +271,16 @@ impl IdentityPort for PgTx {
         Ok(())
     }
 
+    async fn clear_user_roles(&mut self, user_id: Uuid) -> Result<(), PersistError> {
+        let tx = self.tx_mut()?;
+        sqlx::query("DELETE FROM user_roles WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(())
+    }
+
     async fn bind_hq(&mut self, user_id: Uuid) -> Result<(), PersistError> {
         let tx = self.tx_mut()?;
         sqlx::query("INSERT INTO user_hq_scope (user_id) VALUES ($1)")

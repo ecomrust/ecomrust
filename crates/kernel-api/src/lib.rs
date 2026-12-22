@@ -1,11 +1,14 @@
 //! HTTP API composition root for the ecomrust kernel.
 //!
 //! `GET /health` stays public. Staff sign-in, the session probe, and sign-out
-//! are `POST`, `GET`, and `DELETE` `/v1/session`. OpenAPI and `/metrics` stay out.
+//! are `POST`, `GET`, and `DELETE` `/v1/session`. Vendor and warehouse routes
+//! authorize the current grants before they read or write. OpenAPI and
+//! `/metrics` stay out.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod admin;
 mod config;
 mod health;
 mod session;
@@ -14,13 +17,13 @@ pub use config::{Config, ConfigError};
 pub use health::{AppState, HealthStatus, health};
 
 use axum::Router;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use http::header::{AUTHORIZATION, COOKIE};
 use storage_postgres::PgStore;
 use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
 use tower_http::trace::TraceLayer;
 
-/// Builds the Axum router: public health plus the staff session routes.
+/// Builds the Axum router: public health, staff session, and scoped staff routes.
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -30,6 +33,24 @@ pub fn router(state: AppState) -> Router {
                 .get(session::whoami)
                 .delete(session::logout_route),
         )
+        .route(
+            "/v1/vendors",
+            post(admin::create_vendor).get(admin::list_vendors),
+        )
+        .route("/v1/vendors/{id}", get(admin::get_vendor))
+        .route("/v1/vendors/{id}/groups", post(admin::create_vendor_group))
+        .route(
+            "/v1/vendors/{id}/employees",
+            post(admin::create_vendor_employee),
+        )
+        .route("/v1/warehouses", post(admin::create_warehouse))
+        .route("/v1/warehouses/{id}", get(admin::get_warehouse))
+        .route("/v1/warehouses/{id}/act", post(admin::act_warehouse))
+        .route(
+            "/v1/warehouses/{id}/employees",
+            post(admin::create_warehouse_employee),
+        )
+        .route("/v1/users/{id}/roles", delete(admin::clear_roles))
         .layer(SetSensitiveRequestHeadersLayer::new(vec![
             AUTHORIZATION,
             COOKIE,
@@ -48,9 +69,9 @@ pub async fn build_app(config: &Config) -> Result<Router, anyhow::Error> {
     let store = PgStore::connect(config.database_url())
         .await
         .map_err(|e| anyhow::anyhow!("store connect failed: {e}"))?;
-    Ok(router(
-        AppState::new(store).with_secure_session_cookie(config.session_cookie_secure()),
-    ))
+    Ok(router(AppState::new(store).with_secure_session_cookie(
+        config.session_cookie_secure(),
+    )))
 }
 
 /// Connects using an explicit URL (integration tests).
