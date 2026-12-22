@@ -7,6 +7,7 @@ members = [
     "crates/storage-postgres",
     "crates/observability",
     "crates/auth-email",
+    "crates/plugin-host",
 ]
 
 [workspace.package]
@@ -22,6 +23,7 @@ storage-contract = { path = "crates/storage-contract" }
 storage-postgres = { path = "crates/storage-postgres" }
 observability = { path = "crates/observability" }
 auth-email = { path = "crates/auth-email" }
+plugin-host = { path = "crates/plugin-host" }
 
 # Exact Phase 1 pins (01-02-PLAN artifacts / STACK.md)
 tokio = { version = "=1.55.0", features = [

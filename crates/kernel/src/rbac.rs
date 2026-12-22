@@ -27,6 +27,10 @@ pub enum Permission {
     WarehouseRead,
     /// Act on a warehouse.
     WarehouseAct,
+    /// Inspect and list installed plugins.
+    PluginRead,
+    /// Install, swap, and remove plugins.
+    PluginManage,
 }
 
 impl Permission {
@@ -40,12 +44,14 @@ impl Permission {
             Self::VendorEmployeeCreate => "vendor_employee.create",
             Self::WarehouseRead => "warehouse.read",
             Self::WarehouseAct => "warehouse.act",
+            Self::PluginRead => "plugin.read",
+            Self::PluginManage => "plugin.manage",
         }
     }
 
     /// Parses an exact catalog key.
     ///
-    /// Empty text, surrounding space, and any string outside the six keys
+    /// Empty text, surrounding space, and any string outside the catalog keys
     /// return `None`. Comparison is case-sensitive.
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
@@ -56,6 +62,8 @@ impl Permission {
             "vendor_employee.create" => Some(Self::VendorEmployeeCreate),
             "warehouse.read" => Some(Self::WarehouseRead),
             "warehouse.act" => Some(Self::WarehouseAct),
+            "plugin.read" => Some(Self::PluginRead),
+            "plugin.manage" => Some(Self::PluginManage),
             _ => None,
         }
     }

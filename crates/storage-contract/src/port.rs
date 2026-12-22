@@ -326,3 +326,52 @@ pub trait IdentityPort: Send {
         only: Option<&[Uuid]>,
     ) -> impl Future<Output = Result<Vec<Uuid>, PersistError>> + Send;
 }
+
+/// Durable record of an installed plugin and its operator-consented capabilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledPluginRow {
+    /// Unique plugin identifier.
+    pub id: String,
+    /// Human-readable plugin name.
+    pub name: String,
+    /// Plugin semantic version.
+    pub version: String,
+    /// Canonical seam kind (`payment`, `fulfillment`, `tax`, `auth`).
+    pub kind: String,
+    /// Verified ABI version string.
+    pub abi_version: String,
+    /// Verified lowercase hex SHA-256 digest.
+    pub checksum_sha256: String,
+    /// Entrypoint symbol or module path.
+    pub entrypoint: String,
+    /// Explicitly granted capability keys.
+    pub granted_capabilities: Vec<String>,
+    /// Staff user who granted consent.
+    pub consented_by: Uuid,
+}
+
+/// Transactional plugin registry persistence port.
+pub trait PluginPort {
+    /// Inserts or replaces an installed plugin record inside the active transaction.
+    fn upsert_installed_plugin(
+        &mut self,
+        row: &InstalledPluginRow,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Lists all installed plugins ordered by id.
+    fn list_installed_plugins(
+        &mut self,
+    ) -> impl Future<Output = Result<Vec<InstalledPluginRow>, PersistError>> + Send;
+
+    /// Loads one installed plugin by id.
+    fn find_installed_plugin(
+        &mut self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<InstalledPluginRow>, PersistError>> + Send;
+
+    /// Removes an installed plugin by id. Returns true if a row was deleted.
+    fn delete_installed_plugin(
+        &mut self,
+        id: &str,
+    ) -> impl Future<Output = Result<bool, PersistError>> + Send;
+}

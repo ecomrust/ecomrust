@@ -26,6 +26,8 @@ serde.workspace = true
 serde_json.workspace = true
 cookie.workspace = true
 kernel.workspace = true
+plugin-host.workspace = true
+storage-contract.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

@@ -8,6 +8,7 @@
 
 mod error_map;
 mod identity;
+mod plugins;
 mod pool;
 mod tx;
 

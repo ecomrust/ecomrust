@@ -10,6 +10,9 @@ mod error;
 mod port;
 
 pub use error::PersistError;
-pub use port::{ActorScope, AuditEvent, IdentityPort, StaffUser, StoragePort, StorageTx, UserStatus};
+pub use port::{
+    ActorScope, AuditEvent, IdentityPort, InstalledPluginRow, PluginPort, StaffUser, StoragePort,
+    StorageTx, UserStatus,
+};
 
 use tracing as _;

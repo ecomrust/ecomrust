@@ -11,6 +11,7 @@
 mod admin;
 mod config;
 mod health;
+mod plugins;
 mod session;
 
 pub use config::{Config, ConfigError};
@@ -52,6 +53,9 @@ pub fn router(state: AppState) -> Router {
             post(admin::create_warehouse_employee),
         )
         .route("/v1/users/{id}/roles", delete(admin::clear_roles))
+        .route("/v1/plugins", get(plugins::list_plugins_route))
+        .route("/v1/plugins/inspect", post(plugins::inspect_plugin_route))
+        .route("/v1/plugins/install", post(plugins::install_plugin_route))
         .layer(SetSensitiveRequestHeadersLayer::new(vec![
             AUTHORIZATION,
             COOKIE,
