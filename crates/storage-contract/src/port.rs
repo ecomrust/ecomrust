@@ -585,18 +585,47 @@ pub struct OrderRow {
     pub subtotal_minor: i64,
     /// Tax in minor currency units.
     pub tax_minor: i64,
+    /// Country-neutral tax breakdown lines (`code`, `label`, `rate_bps`, `amount_minor`).
+    pub tax_lines: serde_json::Value,
     /// Total in minor currency units.
     pub total_minor: i64,
     /// Linked durable stock reservation UUID.
     pub reservation_id: Uuid,
-    /// Order FSM state (`pending`, `paid`, `fulfilled`, `cancelled`).
+    /// Order FSM state (`pending`, `authorized`, `paid`, `fulfilled`, `cancelled`).
     pub state: String,
-    /// Optional payment reference recorded on pay.
+    /// Optional payment reference recorded on authorize/pay/capture.
     pub payment_ref: Option<String>,
     /// Optional fulfillment reference recorded on fulfill.
     pub fulfillment_ref: Option<String>,
-    /// Caller-supplied idempotency key.
+    /// Caller-supplied idempotency key for order creation.
     pub idempotency_key: String,
+    /// Optional idempotency key recorded on payment authorization.
+    pub authorize_idempotency_key: Option<String>,
+    /// Optional idempotency key recorded on payment capture/pay.
+    pub pay_idempotency_key: Option<String>,
+    /// Optional idempotency key recorded on fulfillment.
+    pub fulfill_idempotency_key: Option<String>,
+}
+
+/// Parameters for an atomic order state transition.
+#[derive(Debug, Clone, Copy)]
+pub struct OrderTransition<'a> {
+    /// Order UUID.
+    pub id: Uuid,
+    /// Required current state for optimistic concurrency.
+    pub expected_state: &'a str,
+    /// Target state after transition.
+    pub next_state: &'a str,
+    /// Optional payment reference to record.
+    pub payment_ref: Option<&'a str>,
+    /// Optional fulfillment reference to record.
+    pub fulfillment_ref: Option<&'a str>,
+    /// Optional authorize idempotency key to record.
+    pub authorize_idempotency_key: Option<&'a str>,
+    /// Optional pay/capture idempotency key to record.
+    pub pay_idempotency_key: Option<&'a str>,
+    /// Optional fulfill idempotency key to record.
+    pub fulfill_idempotency_key: Option<&'a str>,
 }
 
 /// Persisted transactional outbox event row.
@@ -637,18 +666,20 @@ pub trait OrderOutboxPort {
         id: Uuid,
     ) -> impl Future<Output = Result<Option<OrderRow>, PersistError>> + Send;
 
+    /// Loads one order by its creation idempotency key.
+    fn find_order_by_idempotency_key(
+        &mut self,
+        idempotency_key: &str,
+    ) -> impl Future<Output = Result<Option<OrderRow>, PersistError>> + Send;
+
     /// Lists orders ordered by creation time descending.
     fn list_orders(&mut self) -> impl Future<Output = Result<Vec<OrderRow>, PersistError>> + Send;
 
-    /// Transitions an order from `expected_state` to `next_state`, updating optional refs.
+    /// Transitions an order from `expected_state` to `next_state`, updating optional refs and idempotency keys.
     /// Returns `Ok(None)` if the order does not exist or is not in `expected_state`.
     fn transition_order_state(
         &mut self,
-        id: Uuid,
-        expected_state: &str,
-        next_state: &str,
-        payment_ref: Option<&str>,
-        fulfillment_ref: Option<&str>,
+        transition: OrderTransition<'_>,
     ) -> impl Future<Output = Result<Option<OrderRow>, PersistError>> + Send;
 
     /// Appends an event to the transactional outbox inside the active transaction.

@@ -899,7 +899,10 @@ pub(crate) async fn commit_reservation_route(
     }
 }
 
-async fn authenticate_session(state: &AppState, headers: &HeaderMap) -> Result<Uuid, Response> {
+pub(crate) async fn authenticate_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Uuid, Response> {
     let raw_token =
         token_from_headers(headers).ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?;
     let user = load_session(state.store(), &raw_token)
@@ -908,7 +911,7 @@ async fn authenticate_session(state: &AppState, headers: &HeaderMap) -> Result<U
     Ok(user.user_id)
 }
 
-async fn authorize_user(
+pub(crate) async fn authorize_user(
     state: &AppState,
     user_id: Uuid,
     permission: Permission,

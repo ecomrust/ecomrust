@@ -12,9 +12,9 @@ mod port;
 pub use error::PersistError;
 pub use port::{
     ActorScope, AuditEvent, AuditRecordRow, CatalogInventoryPort, IdentityPort, InstalledPluginRow,
-    InventoryLevelRow, OrderOutboxPort, OrderRow, OutboxEventRow, PluginPort, ProductRow,
-    ProductVariantRow, ReserveOutcome, StaffUser, StockReservationRow, StoragePort, StorageTx,
-    UserStatus, WarehouseRow,
+    InventoryLevelRow, OrderOutboxPort, OrderRow, OrderTransition, OutboxEventRow, PluginPort,
+    ProductRow, ProductVariantRow, ReserveOutcome, StaffUser, StockReservationRow, StoragePort,
+    StorageTx, UserStatus, WarehouseRow,
 };
 
 use tracing as _;

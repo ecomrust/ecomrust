@@ -1,7 +1,9 @@
 //! Postgres implementation of `OrderOutboxPort`.
 
 use sqlx::Row;
-use storage_contract::{AuditRecordRow, OrderOutboxPort, OrderRow, OutboxEventRow, PersistError};
+use storage_contract::{
+    AuditRecordRow, OrderOutboxPort, OrderRow, OrderTransition, OutboxEventRow, PersistError,
+};
 use uuid::Uuid;
 
 use crate::PgTx;
@@ -16,12 +18,16 @@ fn map_order(r: &sqlx::postgres::PgRow) -> OrderRow {
         currency: r.get("currency"),
         subtotal_minor: r.get("subtotal_minor"),
         tax_minor: r.get("tax_minor"),
+        tax_lines: r.get("tax_lines"),
         total_minor: r.get("total_minor"),
         reservation_id: r.get("reservation_id"),
         state: r.get("state"),
         payment_ref: r.get("payment_ref"),
         fulfillment_ref: r.get("fulfillment_ref"),
         idempotency_key: r.get("idempotency_key"),
+        authorize_idempotency_key: r.get("authorize_idempotency_key"),
+        pay_idempotency_key: r.get("pay_idempotency_key"),
+        fulfill_idempotency_key: r.get("fulfill_idempotency_key"),
     }
 }
 
@@ -30,8 +36,9 @@ impl OrderOutboxPort for PgTx {
         let tx = self.tx_mut()?;
         if let Some(existing) = sqlx::query(
             "SELECT id, vendor_id, warehouse_id, product_id, quantity, currency, \
-                    subtotal_minor, tax_minor, total_minor, reservation_id, state, \
-                    payment_ref, fulfillment_ref, idempotency_key \
+                    subtotal_minor, tax_minor, tax_lines, total_minor, reservation_id, state, \
+                    payment_ref, fulfillment_ref, idempotency_key, \
+                    authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key \
              FROM orders WHERE idempotency_key = $1",
         )
         .bind(&row.idempotency_key)
@@ -44,12 +51,14 @@ impl OrderOutboxPort for PgTx {
 
         let inserted = sqlx::query(
             "INSERT INTO orders (id, vendor_id, warehouse_id, product_id, quantity, currency, \
-                    subtotal_minor, tax_minor, total_minor, reservation_id, state, \
-                    payment_ref, fulfillment_ref, idempotency_key) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+                    subtotal_minor, tax_minor, tax_lines, total_minor, reservation_id, state, \
+                    payment_ref, fulfillment_ref, idempotency_key, \
+                    authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) \
              RETURNING id, vendor_id, warehouse_id, product_id, quantity, currency, \
-                       subtotal_minor, tax_minor, total_minor, reservation_id, state, \
-                       payment_ref, fulfillment_ref, idempotency_key",
+                       subtotal_minor, tax_minor, tax_lines, total_minor, reservation_id, state, \
+                       payment_ref, fulfillment_ref, idempotency_key, \
+                       authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key",
         )
         .bind(row.id)
         .bind(row.vendor_id)
@@ -59,12 +68,16 @@ impl OrderOutboxPort for PgTx {
         .bind(&row.currency)
         .bind(row.subtotal_minor)
         .bind(row.tax_minor)
+        .bind(&row.tax_lines)
         .bind(row.total_minor)
         .bind(row.reservation_id)
         .bind(&row.state)
         .bind(&row.payment_ref)
         .bind(&row.fulfillment_ref)
         .bind(&row.idempotency_key)
+        .bind(&row.authorize_idempotency_key)
+        .bind(&row.pay_idempotency_key)
+        .bind(&row.fulfill_idempotency_key)
         .fetch_one(&mut **tx)
         .await
         .map_err(crate::error_map::map_sqlx)?;
@@ -76,11 +89,31 @@ impl OrderOutboxPort for PgTx {
         let tx = self.tx_mut()?;
         let row = sqlx::query(
             "SELECT id, vendor_id, warehouse_id, product_id, quantity, currency, \
-                    subtotal_minor, tax_minor, total_minor, reservation_id, state, \
-                    payment_ref, fulfillment_ref, idempotency_key \
+                    subtotal_minor, tax_minor, tax_lines, total_minor, reservation_id, state, \
+                    payment_ref, fulfillment_ref, idempotency_key, \
+                    authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key \
              FROM orders WHERE id = $1",
         )
         .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(crate::error_map::map_sqlx)?;
+        Ok(row.as_ref().map(map_order))
+    }
+
+    async fn find_order_by_idempotency_key(
+        &mut self,
+        idempotency_key: &str,
+    ) -> Result<Option<OrderRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let row = sqlx::query(
+            "SELECT id, vendor_id, warehouse_id, product_id, quantity, currency, \
+                    subtotal_minor, tax_minor, tax_lines, total_minor, reservation_id, state, \
+                    payment_ref, fulfillment_ref, idempotency_key, \
+                    authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key \
+             FROM orders WHERE idempotency_key = $1",
+        )
+        .bind(idempotency_key)
         .fetch_optional(&mut **tx)
         .await
         .map_err(crate::error_map::map_sqlx)?;
@@ -91,8 +124,9 @@ impl OrderOutboxPort for PgTx {
         let tx = self.tx_mut()?;
         let rows = sqlx::query(
             "SELECT id, vendor_id, warehouse_id, product_id, quantity, currency, \
-                    subtotal_minor, tax_minor, total_minor, reservation_id, state, \
-                    payment_ref, fulfillment_ref, idempotency_key \
+                    subtotal_minor, tax_minor, tax_lines, total_minor, reservation_id, state, \
+                    payment_ref, fulfillment_ref, idempotency_key, \
+                    authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key \
              FROM orders ORDER BY created_at DESC",
         )
         .fetch_all(&mut **tx)
@@ -103,11 +137,7 @@ impl OrderOutboxPort for PgTx {
 
     async fn transition_order_state(
         &mut self,
-        id: Uuid,
-        expected_state: &str,
-        next_state: &str,
-        payment_ref: Option<&str>,
-        fulfillment_ref: Option<&str>,
+        t: OrderTransition<'_>,
     ) -> Result<Option<OrderRow>, PersistError> {
         let tx = self.tx_mut()?;
         let row = sqlx::query(
@@ -115,17 +145,24 @@ impl OrderOutboxPort for PgTx {
              SET state = $3, \
                  payment_ref = COALESCE($4, payment_ref), \
                  fulfillment_ref = COALESCE($5, fulfillment_ref), \
+                 authorize_idempotency_key = COALESCE($6, authorize_idempotency_key), \
+                 pay_idempotency_key = COALESCE($7, pay_idempotency_key), \
+                 fulfill_idempotency_key = COALESCE($8, fulfill_idempotency_key), \
                  updated_at = now() \
              WHERE id = $1 AND state = $2 \
              RETURNING id, vendor_id, warehouse_id, product_id, quantity, currency, \
-                       subtotal_minor, tax_minor, total_minor, reservation_id, state, \
-                       payment_ref, fulfillment_ref, idempotency_key",
+                       subtotal_minor, tax_minor, tax_lines, total_minor, reservation_id, state, \
+                       payment_ref, fulfillment_ref, idempotency_key, \
+                       authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key",
         )
-        .bind(id)
-        .bind(expected_state)
-        .bind(next_state)
-        .bind(payment_ref)
-        .bind(fulfillment_ref)
+        .bind(t.id)
+        .bind(t.expected_state)
+        .bind(t.next_state)
+        .bind(t.payment_ref)
+        .bind(t.fulfillment_ref)
+        .bind(t.authorize_idempotency_key)
+        .bind(t.pay_idempotency_key)
+        .bind(t.fulfill_idempotency_key)
         .fetch_optional(&mut **tx)
         .await
         .map_err(crate::error_map::map_sqlx)?;

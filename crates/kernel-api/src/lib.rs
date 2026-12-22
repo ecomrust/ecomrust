@@ -102,6 +102,11 @@ pub fn router(state: AppState) -> Router {
             post(orders::create_order_route).get(orders::list_orders_route),
         )
         .route("/v1/orders/{id}", get(orders::get_order_route))
+        .route(
+            "/v1/orders/{id}/authorize",
+            post(orders::authorize_order_route),
+        )
+        .route("/v1/orders/{id}/capture", post(orders::capture_order_route))
         .route("/v1/orders/{id}/pay", post(orders::pay_order_route))
         .route("/v1/orders/{id}/fulfill", post(orders::fulfill_order_route))
         .route("/v1/orders/{id}/cancel", post(orders::cancel_order_route))

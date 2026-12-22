@@ -1,59 +1,90 @@
-//! Commerce order FSM, manual payment/tax/fulfillment, outbox, and audit read endpoints.
+//! Commerce order FSM, manual payment/tax/fulfillment, transactional outbox, and audit read APIs.
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use kernel::{Permission, ResourceRef};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use storage_contract::{
-    AuditEvent, CatalogInventoryPort, OrderOutboxPort, OrderRow, OutboxEventRow, ReserveOutcome,
-    StockReservationRow, StoragePort, StorageTx,
+    AuditEvent, CatalogInventoryPort, OrderOutboxPort, OrderRow, OrderTransition, OutboxEventRow,
+    ReserveOutcome, StockReservationRow, StoragePort, StorageTx,
 };
-use time::{Duration as TimeDuration, OffsetDateTime};
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::catalog::{ORDER_RESERVATION_TTL_SECONDS, require_permission};
+use crate::catalog::{ORDER_RESERVATION_TTL_SECONDS, authenticate_session, authorize_user};
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct CreateOrderRequest {
-    vendor_id: Uuid,
-    warehouse_id: Uuid,
-    product_id: Uuid,
-    quantity: i64,
-    #[serde(default)]
-    tax_bps: Option<i64>,
-    idempotency_key: String,
+fn error_response(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
 }
 
+/// Default manual tax rate in basis points (10.00%).
+const DEFAULT_TAX_BPS: i64 = 1000;
+
+/// Request payload for `POST /v1/orders`.
 #[derive(Debug, Deserialize)]
-pub(crate) struct PayOrderRequest {
-    payment_ref: String,
+#[serde(deny_unknown_fields)]
+pub struct CreateOrderRequest {
+    pub vendor_id: Uuid,
+    pub warehouse_id: Uuid,
+    pub product_id: Uuid,
+    pub quantity: i64,
+    pub idempotency_key: String,
+    /// Optional country-neutral tax rate in basis points (defaults to 1000 = 10%).
+    pub tax_bps: Option<i64>,
 }
 
+/// Request payload for `POST /v1/orders/{id}/authorize`.
 #[derive(Debug, Deserialize)]
-pub(crate) struct FulfillOrderRequest {
-    fulfillment_ref: String,
+#[serde(deny_unknown_fields)]
+pub struct AuthorizeOrderRequest {
+    pub payment_ref: String,
+    pub idempotency_key: Option<String>,
 }
 
+/// Request payload for `POST /v1/orders/{id}/pay` and `POST /v1/orders/{id}/capture`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PayOrderRequest {
+    pub payment_ref: Option<String>,
+    pub idempotency_key: Option<String>,
+}
+
+/// Request payload for `POST /v1/orders/{id}/fulfill`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FulfillOrderRequest {
+    pub fulfillment_ref: String,
+    pub idempotency_key: Option<String>,
+}
+
+/// Query parameters for `GET /v1/audit`.
+#[derive(Debug, Deserialize)]
+pub struct AuditQuery {
+    pub limit: Option<i64>,
+}
+
+/// Order JSON response DTO.
 #[derive(Debug, Serialize)]
-struct OrderResponse {
-    id: Uuid,
-    vendor_id: Uuid,
-    warehouse_id: Uuid,
-    product_id: Uuid,
-    quantity: i64,
-    currency: String,
-    subtotal_minor: i64,
-    tax_minor: i64,
-    total_minor: i64,
-    reservation_id: Uuid,
-    state: String,
-    payment_ref: Option<String>,
-    fulfillment_ref: Option<String>,
-    idempotency_key: String,
+pub struct OrderResponse {
+    pub id: Uuid,
+    pub vendor_id: Uuid,
+    pub warehouse_id: Uuid,
+    pub product_id: Uuid,
+    pub quantity: i64,
+    pub currency: String,
+    pub subtotal_minor: i64,
+    pub tax_minor: i64,
+    pub tax_lines: Value,
+    pub total_minor: i64,
+    pub reservation_id: Uuid,
+    pub state: String,
+    pub payment_ref: Option<String>,
+    pub fulfillment_ref: Option<String>,
+    pub idempotency_key: String,
 }
 
 impl From<OrderRow> for OrderResponse {
@@ -67,6 +98,7 @@ impl From<OrderRow> for OrderResponse {
             currency: r.currency,
             subtotal_minor: r.subtotal_minor,
             tax_minor: r.tax_minor,
+            tax_lines: r.tax_lines,
             total_minor: r.total_minor,
             reservation_id: r.reservation_id,
             state: r.state,
@@ -77,256 +109,357 @@ impl From<OrderRow> for OrderResponse {
     }
 }
 
+/// Outbox event JSON DTO.
 #[derive(Debug, Serialize)]
-struct OutboxResponse {
-    id: Uuid,
-    topic: String,
-    payload: serde_json::Value,
+pub struct OutboxEventResponse {
+    pub id: Uuid,
+    pub topic: String,
+    pub payload: Value,
 }
 
+/// Audit event JSON DTO.
 #[derive(Debug, Serialize)]
-struct AuditResponse {
-    id: Uuid,
-    actor: String,
-    action: String,
-    subject: String,
+pub struct AuditRecordResponse {
+    pub id: Uuid,
+    pub actor: String,
+    pub action: String,
+    pub subject: String,
 }
 
-fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
-    (status, Json(json!({ "error": code, "message": message }))).into_response()
+fn compute_manual_tax_lines(subtotal_minor: i64, tax_bps: i64) -> (i64, Value) {
+    let tax_minor = subtotal_minor.saturating_mul(tax_bps) / 10_000;
+    let lines = if tax_bps > 0 {
+        json!([
+            {
+                "code": "manual_tax",
+                "label": "Manual Tax",
+                "rate_bps": tax_bps,
+                "amount_minor": tax_minor,
+            }
+        ])
+    } else {
+        json!([])
+    };
+    (tax_minor, lines)
 }
 
-/// `POST /v1/orders` — creates a pending order, reserves stock atomically, and emits an outbox event.
-pub(crate) async fn create_order_route(
+fn validate_non_empty<'a>(value: &'a str, field: &str) -> Result<&'a str, Response> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            &format!("{field} must not be empty"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn validate_optional_key(key: Option<&str>) -> Result<Option<&str>, Response> {
+    match key {
+        Some(raw) => Ok(Some(validate_non_empty(raw, "idempotency_key")?)),
+        None => Ok(None),
+    }
+}
+
+/// `POST /v1/orders` — creates a `pending` order, reserves stock, computes manual tax lines, and writes outbox + audit atomically.
+pub async fn create_order_route(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<CreateOrderRequest>,
+    Json(req): Json<CreateOrderRequest>,
 ) -> Response {
-    if body.quantity <= 0 || body.idempotency_key.trim().is_empty() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "bad_input",
-            "quantity must be positive and idempotency_key non-empty",
-        );
-    }
-
-    let actor_id = match require_permission(
+    let actor_id = match authenticate_session(&state, &headers).await {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    if let Err(r) = authorize_user(
         &state,
-        &headers,
+        actor_id,
         Permission::OrderWrite,
-        ResourceRef::Vendor(body.vendor_id),
+        ResourceRef::Vendor(req.vendor_id),
     )
     .await
     {
-        Ok(id) => id,
-        Err(resp) => return resp,
+        return r;
+    }
+    if req.quantity <= 0 {
+        return error_response(StatusCode::BAD_REQUEST, "quantity must be > 0");
+    }
+    let idem_key = match validate_non_empty(&req.idempotency_key, "idempotency_key") {
+        Ok(k) => k,
+        Err(r) => return r,
     };
+    let tax_bps = req.tax_bps.unwrap_or(DEFAULT_TAX_BPS);
+    if !(0..=10_000).contains(&tax_bps) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "tax_bps must be between 0 and 10000",
+        );
+    }
 
     let mut tx = match state.store().begin().await {
-        Ok(tx) => tx,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(t) => t,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
+
+    // Idempotent retry: return existing order without double-reserving or duplicating outbox events.
+    if let Ok(Some(existing)) = tx.find_order_by_idempotency_key(idem_key).await {
+        if let Err(r) = authorize_user(
+            &state,
+            actor_id,
+            Permission::OrderWrite,
+            ResourceRef::Vendor(existing.vendor_id),
+        )
+        .await
+        {
+            let _ = tx.rollback().await;
+            return r;
+        }
+        let _ = tx.commit().await;
+        return (StatusCode::OK, Json(OrderResponse::from(existing))).into_response();
+    }
 
     let products = match tx.list_products().await {
         Ok(p) => p,
-        Err(_) => {
+        Err(e) => {
             let _ = tx.rollback().await;
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
-    let Some(product) = products.into_iter().find(|p| p.id == body.product_id) else {
+    let Some(product) = products.into_iter().find(|p| p.id == req.product_id) else {
         let _ = tx.rollback().await;
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "product_not_found",
-            "product not found",
-        );
+        return error_response(StatusCode::NOT_FOUND, "product not found");
     };
 
-    let res_req = StockReservationRow {
-        id: Uuid::now_v7(),
-        warehouse_id: body.warehouse_id,
-        product_id: body.product_id,
-        quantity: body.quantity,
-        status: "active".to_string(),
-        idempotency_key: format!("order-res:{}", body.idempotency_key),
-        expires_at: OffsetDateTime::now_utc()
-            + TimeDuration::seconds(ORDER_RESERVATION_TTL_SECONDS),
-    };
-    let reserved = match tx.reserve_stock(&res_req).await {
-        Ok(ReserveOutcome::Reserved(r)) => r,
-        Ok(ReserveOutcome::InsufficientStock) => {
-            let _ = tx.rollback().await;
-            return error_response(
-                StatusCode::CONFLICT,
-                "insufficient_stock",
-                "insufficient available stock",
-            );
-        }
-        Err(_) => {
-            let _ = tx.rollback().await;
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-
-    let tax_bps = body.tax_bps.unwrap_or(1000).clamp(0, 10_000);
-    let subtotal_minor = product.price_minor.saturating_mul(body.quantity);
-    let tax_minor = subtotal_minor.saturating_mul(tax_bps) / 10_000;
+    let subtotal_minor = product.price_minor.saturating_mul(req.quantity);
+    let (tax_minor, tax_lines) = compute_manual_tax_lines(subtotal_minor, tax_bps);
     let total_minor = subtotal_minor.saturating_add(tax_minor);
 
+    let reservation_id = Uuid::now_v7();
+    let res_row = StockReservationRow {
+        id: reservation_id,
+        warehouse_id: req.warehouse_id,
+        product_id: req.product_id,
+        quantity: req.quantity,
+        idempotency_key: format!("order-res:{idem_key}"),
+        status: "active".to_owned(),
+        expires_at: OffsetDateTime::now_utc() + Duration::seconds(ORDER_RESERVATION_TTL_SECONDS),
+    };
+
+    let reserved_id = match tx.reserve_stock(&res_row).await {
+        Ok(ReserveOutcome::Reserved(r)) => r.id,
+        Ok(ReserveOutcome::InsufficientStock) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::CONFLICT, "insufficient available stock");
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+
+    let order_id = Uuid::now_v7();
     let order_row = OrderRow {
-        id: Uuid::now_v7(),
-        vendor_id: body.vendor_id,
-        warehouse_id: body.warehouse_id,
-        product_id: body.product_id,
-        quantity: body.quantity,
+        id: order_id,
+        vendor_id: req.vendor_id,
+        warehouse_id: req.warehouse_id,
+        product_id: req.product_id,
+        quantity: req.quantity,
         currency: product.currency,
         subtotal_minor,
         tax_minor,
+        tax_lines,
         total_minor,
-        reservation_id: reserved.id,
-        state: "pending".to_string(),
+        reservation_id: reserved_id,
+        state: "pending".to_owned(),
         payment_ref: None,
         fulfillment_ref: None,
-        idempotency_key: body.idempotency_key,
+        idempotency_key: idem_key.to_owned(),
+        authorize_idempotency_key: None,
+        pay_idempotency_key: None,
+        fulfill_idempotency_key: None,
     };
 
     let created = match tx.create_order(&order_row).await {
         Ok(o) => o,
-        Err(_) => {
+        Err(e) => {
             let _ = tx.rollback().await;
-            return StatusCode::CONFLICT.into_response();
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
 
-    let outbox = OutboxEventRow {
+    let event = OutboxEventRow {
         id: Uuid::now_v7(),
-        topic: "order.created".to_string(),
+        topic: "order.created".to_owned(),
         payload: json!({
             "order_id": created.id,
             "vendor_id": created.vendor_id,
             "total_minor": created.total_minor,
+            "tax_minor": created.tax_minor,
             "currency": created.currency,
         }),
     };
-    if tx.append_outbox_event(&outbox).await.is_err() {
+    if let Err(e) = tx.append_outbox_event(&event).await {
         let _ = tx.rollback().await;
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
 
-    let actor_str = format!("staff:{actor_id}");
-    let subject_str = format!("order:{}", created.id);
+    let actor_str = actor_id.to_string();
+    let subject_str = created.id.to_string();
     let audit = AuditEvent {
         actor: &actor_str,
-        action: "order.create",
+        action: "order.created",
         subject: Some(&subject_str),
         payload: None,
     };
-    let _ = tx.insert_audit(&audit).await;
-
-    if tx.commit().await.is_err() {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    if let Err(e) = tx.insert_audit(&audit).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
 
+    if let Err(e) = tx.commit().await {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
     (StatusCode::CREATED, Json(OrderResponse::from(created))).into_response()
 }
 
 /// `GET /v1/orders` — lists orders.
-pub(crate) async fn list_orders_route(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(resp) = require_permission(
+pub async fn list_orders_route(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let actor_id = match authenticate_session(&state, &headers).await {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    if let Err(r) = authorize_user(
         &state,
-        &headers,
+        actor_id,
         Permission::OrderRead,
         ResourceRef::Headquarters,
     )
     .await
     {
-        return resp;
+        return r;
     }
-
     let mut tx = match state.store().begin().await {
-        Ok(tx) => tx,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(t) => t,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     let rows = match tx.list_orders().await {
         Ok(r) => r,
-        Err(_) => {
+        Err(e) => {
             let _ = tx.rollback().await;
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
     let _ = tx.commit().await;
-
-    let items: Vec<OrderResponse> = rows.into_iter().map(OrderResponse::from).collect();
-    (StatusCode::OK, Json(json!({ "orders": items }))).into_response()
+    let body: Vec<OrderResponse> = rows.into_iter().map(OrderResponse::from).collect();
+    (StatusCode::OK, Json(json!({ "orders": body }))).into_response()
 }
 
 /// `GET /v1/orders/{id}` — fetches one order by UUID.
-pub(crate) async fn get_order_route(
+pub async fn get_order_route(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(order_id): Path<Uuid>,
+    Path(id): Path<Uuid>,
 ) -> Response {
-    if let Err(resp) = require_permission(
+    let actor_id = match authenticate_session(&state, &headers).await {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let mut tx = match state.store().begin().await {
+        Ok(t) => t,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let row = match tx.get_order(id).await {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::NOT_FOUND, "order not found");
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    if let Err(r) = authorize_user(
         &state,
-        &headers,
+        actor_id,
         Permission::OrderRead,
-        ResourceRef::Headquarters,
+        ResourceRef::Vendor(row.vendor_id),
     )
     .await
     {
-        return resp;
+        let _ = tx.rollback().await;
+        return r;
     }
-
-    let mut tx = match state.store().begin().await {
-        Ok(tx) => tx,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    let row = match tx.get_order(order_id).await {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            let _ = tx.commit().await;
-            return StatusCode::NOT_FOUND.into_response();
-        }
-        Err(_) => {
-            let _ = tx.rollback().await;
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
     let _ = tx.commit().await;
-
     (StatusCode::OK, Json(OrderResponse::from(row))).into_response()
 }
 
-/// `POST /v1/orders/{id}/pay` — transitions `pending -> paid`, commits stock reservation, and appends outbox event.
-pub(crate) async fn pay_order_route(
+/// `POST /v1/orders/{id}/authorize` — authorizes manual payment (`pending -> authorized`), separate from capture.
+pub async fn authorize_order_route(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(order_id): Path<Uuid>,
-    Json(body): Json<PayOrderRequest>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<AuthorizeOrderRequest>,
 ) -> Response {
-    let actor_id = match require_permission(
-        &state,
-        &headers,
-        Permission::OrderWrite,
-        ResourceRef::Headquarters,
-    )
-    .await
-    {
+    let actor_id = match authenticate_session(&state, &headers).await {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(r) => return r,
+    };
+    let payment_ref = match validate_non_empty(&req.payment_ref, "payment_ref") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let idem_key = match validate_optional_key(req.idempotency_key.as_deref()) {
+        Ok(k) => k,
+        Err(r) => return r,
     };
 
     let mut tx = match state.store().begin().await {
-        Ok(tx) => tx,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(t) => t,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
 
+    let current = match tx.get_order(id).await {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::NOT_FOUND, "order not found");
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    if let Err(r) = authorize_user(
+        &state,
+        actor_id,
+        Permission::OrderWrite,
+        ResourceRef::Vendor(current.vendor_id),
+    )
+    .await
+    {
+        let _ = tx.rollback().await;
+        return r;
+    }
+
+    if let Some(key) = idem_key
+        && current.authorize_idempotency_key.as_deref() == Some(key)
+    {
+        let _ = tx.commit().await;
+        return (StatusCode::OK, Json(OrderResponse::from(current))).into_response();
+    }
+
     let updated = match tx
-        .transition_order_state(order_id, "pending", "paid", Some(&body.payment_ref), None)
+        .transition_order_state(OrderTransition {
+            id,
+            expected_state: "pending",
+            next_state: "authorized",
+            payment_ref: Some(payment_ref),
+            fulfillment_ref: None,
+            authorize_idempotency_key: idem_key,
+            pay_idempotency_key: None,
+            fulfill_idempotency_key: None,
+        })
         .await
     {
         Ok(Some(o)) => o,
@@ -334,96 +467,145 @@ pub(crate) async fn pay_order_route(
             let _ = tx.rollback().await;
             return error_response(
                 StatusCode::CONFLICT,
-                "invalid_transition",
-                "order not found or not in pending state",
+                &format!("cannot authorize order from state '{}'", current.state),
             );
         }
-        Err(_) => {
+        Err(e) => {
             let _ = tx.rollback().await;
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
 
-    match tx.commit_reservation(updated.reservation_id).await {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            // The reservation expired or was released before payment; the order stays pending.
-            let _ = tx.rollback().await;
-            return error_response(
-                StatusCode::CONFLICT,
-                "reservation_not_active",
-                "stock reservation expired or was released; reserve stock again",
-            );
-        }
-        Err(_) => {
-            let _ = tx.rollback().await;
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    }
-
-    let outbox = OutboxEventRow {
+    let event = OutboxEventRow {
         id: Uuid::now_v7(),
-        topic: "order.paid".to_string(),
+        topic: "order.authorized".to_owned(),
         payload: json!({
             "order_id": updated.id,
             "payment_ref": updated.payment_ref,
         }),
     };
-    if tx.append_outbox_event(&outbox).await.is_err() {
+    if let Err(e) = tx.append_outbox_event(&event).await {
         let _ = tx.rollback().await;
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
 
-    let actor_str = format!("staff:{actor_id}");
-    let subject_str = format!("order:{}", updated.id);
-    let _ = tx
-        .insert_audit(&AuditEvent {
-            actor: &actor_str,
-            action: "order.pay",
-            subject: Some(&subject_str),
-            payload: None,
-        })
-        .await;
-
-    if tx.commit().await.is_err() {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let actor_str = actor_id.to_string();
+    let subject_str = updated.id.to_string();
+    let audit = AuditEvent {
+        actor: &actor_str,
+        action: "order.authorized",
+        subject: Some(&subject_str),
+        payload: None,
+    };
+    if let Err(e) = tx.insert_audit(&audit).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
 
+    if let Err(e) = tx.commit().await {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
     (StatusCode::OK, Json(OrderResponse::from(updated))).into_response()
 }
 
-/// `POST /v1/orders/{id}/fulfill` — transitions `paid -> fulfilled` and appends outbox event.
-pub(crate) async fn fulfill_order_route(
+/// `POST /v1/orders/{id}/capture` — captures an authorized payment (`authorized -> paid`), commits reservation, and writes outbox + audit.
+pub async fn capture_order_route(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(order_id): Path<Uuid>,
-    Json(body): Json<FulfillOrderRequest>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<PayOrderRequest>,
 ) -> Response {
-    let actor_id = match require_permission(
-        &state,
-        &headers,
-        Permission::OrderWrite,
-        ResourceRef::Headquarters,
-    )
-    .await
-    {
+    capture_or_pay_inner(state, headers, id, req, true).await
+}
+
+/// `POST /v1/orders/{id}/pay` — completes manual payment (`pending | authorized -> paid`), commits reservation, and writes outbox + audit.
+pub async fn pay_order_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<PayOrderRequest>,
+) -> Response {
+    capture_or_pay_inner(state, headers, id, req, false).await
+}
+
+async fn capture_or_pay_inner(
+    state: AppState,
+    headers: HeaderMap,
+    id: Uuid,
+    req: PayOrderRequest,
+    require_authorized: bool,
+) -> Response {
+    let actor_id = match authenticate_session(&state, &headers).await {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(r) => return r,
+    };
+    let payment_ref = match req.payment_ref.as_deref() {
+        Some(raw) => match validate_non_empty(raw, "payment_ref") {
+            Ok(v) => Some(v),
+            Err(r) => return r,
+        },
+        None if !require_authorized => {
+            return error_response(StatusCode::BAD_REQUEST, "payment_ref is required");
+        }
+        None => None,
+    };
+    let idem_key = match validate_optional_key(req.idempotency_key.as_deref()) {
+        Ok(k) => k,
+        Err(r) => return r,
     };
 
     let mut tx = match state.store().begin().await {
-        Ok(tx) => tx,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(t) => t,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+
+    let current = match tx.get_order(id).await {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::NOT_FOUND, "order not found");
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    if let Err(r) = authorize_user(
+        &state,
+        actor_id,
+        Permission::OrderWrite,
+        ResourceRef::Vendor(current.vendor_id),
+    )
+    .await
+    {
+        let _ = tx.rollback().await;
+        return r;
+    }
+
+    if let Some(key) = idem_key
+        && current.pay_idempotency_key.as_deref() == Some(key)
+    {
+        let _ = tx.commit().await;
+        return (StatusCode::OK, Json(OrderResponse::from(current))).into_response();
+    }
+
+    let expected_state = if require_authorized || current.state == "authorized" {
+        "authorized"
+    } else {
+        "pending"
     };
 
     let updated = match tx
-        .transition_order_state(
-            order_id,
-            "paid",
-            "fulfilled",
-            None,
-            Some(&body.fulfillment_ref),
-        )
+        .transition_order_state(OrderTransition {
+            id,
+            expected_state,
+            next_state: "paid",
+            payment_ref,
+            fulfillment_ref: None,
+            authorize_idempotency_key: None,
+            pay_idempotency_key: idem_key,
+            fulfill_idempotency_key: None,
+        })
         .await
     {
         Ok(Some(o)) => o,
@@ -431,72 +613,228 @@ pub(crate) async fn fulfill_order_route(
             let _ = tx.rollback().await;
             return error_response(
                 StatusCode::CONFLICT,
-                "invalid_transition",
-                "order not found or not in paid state",
+                &format!("cannot capture/pay order from state '{}'", current.state),
             );
         }
-        Err(_) => {
+        Err(e) => {
             let _ = tx.rollback().await;
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
 
-    let outbox = OutboxEventRow {
+    if let Err(e) = tx.commit_reservation(updated.reservation_id).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+
+    let event = OutboxEventRow {
         id: Uuid::now_v7(),
-        topic: "order.fulfilled".to_string(),
+        topic: "order.paid".to_owned(),
+        payload: json!({
+            "order_id": updated.id,
+            "payment_ref": updated.payment_ref,
+        }),
+    };
+    if let Err(e) = tx.append_outbox_event(&event).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+
+    let actor_str = actor_id.to_string();
+    let subject_str = updated.id.to_string();
+    let audit = AuditEvent {
+        actor: &actor_str,
+        action: "order.paid",
+        subject: Some(&subject_str),
+        payload: None,
+    };
+    if let Err(e) = tx.insert_audit(&audit).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+
+    if let Err(e) = tx.commit().await {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    (StatusCode::OK, Json(OrderResponse::from(updated))).into_response()
+}
+
+/// `POST /v1/orders/{id}/fulfill` — completes manual fulfillment (`paid -> fulfilled`) and writes outbox + audit.
+pub async fn fulfill_order_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(req): Json<FulfillOrderRequest>,
+) -> Response {
+    let actor_id = match authenticate_session(&state, &headers).await {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let fulfillment_ref = match validate_non_empty(&req.fulfillment_ref, "fulfillment_ref") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let idem_key = match validate_optional_key(req.idempotency_key.as_deref()) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+
+    let mut tx = match state.store().begin().await {
+        Ok(t) => t,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+
+    let current = match tx.get_order(id).await {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::NOT_FOUND, "order not found");
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    if let Err(r) = authorize_user(
+        &state,
+        actor_id,
+        Permission::OrderWrite,
+        ResourceRef::Vendor(current.vendor_id),
+    )
+    .await
+    {
+        let _ = tx.rollback().await;
+        return r;
+    }
+
+    if let Some(key) = idem_key
+        && current.fulfill_idempotency_key.as_deref() == Some(key)
+    {
+        let _ = tx.commit().await;
+        return (StatusCode::OK, Json(OrderResponse::from(current))).into_response();
+    }
+
+    let updated = match tx
+        .transition_order_state(OrderTransition {
+            id,
+            expected_state: "paid",
+            next_state: "fulfilled",
+            payment_ref: None,
+            fulfillment_ref: Some(fulfillment_ref),
+            authorize_idempotency_key: None,
+            pay_idempotency_key: None,
+            fulfill_idempotency_key: idem_key,
+        })
+        .await
+    {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return error_response(
+                StatusCode::CONFLICT,
+                &format!("cannot fulfill order from state '{}'", current.state),
+            );
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+
+    let event = OutboxEventRow {
+        id: Uuid::now_v7(),
+        topic: "order.fulfilled".to_owned(),
         payload: json!({
             "order_id": updated.id,
             "fulfillment_ref": updated.fulfillment_ref,
         }),
     };
-    if tx.append_outbox_event(&outbox).await.is_err() {
+    if let Err(e) = tx.append_outbox_event(&event).await {
         let _ = tx.rollback().await;
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
 
-    let actor_str = format!("staff:{actor_id}");
-    let subject_str = format!("order:{}", updated.id);
-    let _ = tx
-        .insert_audit(&AuditEvent {
-            actor: &actor_str,
-            action: "order.fulfill",
-            subject: Some(&subject_str),
-            payload: None,
-        })
-        .await;
-
-    if tx.commit().await.is_err() {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let actor_str = actor_id.to_string();
+    let subject_str = updated.id.to_string();
+    let audit = AuditEvent {
+        actor: &actor_str,
+        action: "order.fulfilled",
+        subject: Some(&subject_str),
+        payload: None,
+    };
+    if let Err(e) = tx.insert_audit(&audit).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
 
+    if let Err(e) = tx.commit().await {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
     (StatusCode::OK, Json(OrderResponse::from(updated))).into_response()
 }
 
-/// `POST /v1/orders/{id}/cancel` — transitions `pending -> cancelled`, releases stock reservation, and appends outbox event.
-pub(crate) async fn cancel_order_route(
+/// `POST /v1/orders/{id}/cancel` — cancels an unfulfilled order (`pending | authorized -> cancelled`) and releases reservation.
+pub async fn cancel_order_route(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(order_id): Path<Uuid>,
+    Path(id): Path<Uuid>,
 ) -> Response {
-    let actor_id = match require_permission(
-        &state,
-        &headers,
-        Permission::OrderWrite,
-        ResourceRef::Headquarters,
-    )
-    .await
-    {
+    let actor_id = match authenticate_session(&state, &headers).await {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(r) => return r,
     };
 
     let mut tx = match state.store().begin().await {
-        Ok(tx) => tx,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(t) => t,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+
+    let current = match tx.get_order(id).await {
+        Ok(Some(o)) => o,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::NOT_FOUND, "order not found");
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    if let Err(r) = authorize_user(
+        &state,
+        actor_id,
+        Permission::OrderWrite,
+        ResourceRef::Vendor(current.vendor_id),
+    )
+    .await
+    {
+        let _ = tx.rollback().await;
+        return r;
+    }
+
+    let expected_state = match current.state.as_str() {
+        "pending" => "pending",
+        "authorized" => "authorized",
+        other => {
+            let _ = tx.rollback().await;
+            return error_response(
+                StatusCode::CONFLICT,
+                &format!("cannot cancel order from state '{other}'"),
+            );
+        }
     };
 
     let updated = match tx
-        .transition_order_state(order_id, "pending", "cancelled", None, None)
+        .transition_order_state(OrderTransition {
+            id,
+            expected_state,
+            next_state: "cancelled",
+            payment_ref: None,
+            fulfillment_ref: None,
+            authorize_idempotency_key: None,
+            pay_idempotency_key: None,
+            fulfill_idempotency_key: None,
+        })
         .await
     {
         Ok(Some(o)) => o,
@@ -504,130 +842,131 @@ pub(crate) async fn cancel_order_route(
             let _ = tx.rollback().await;
             return error_response(
                 StatusCode::CONFLICT,
-                "invalid_transition",
-                "order not found or not in pending state",
+                &format!("cannot cancel order from state '{}'", current.state),
             );
         }
-        Err(_) => {
+        Err(e) => {
             let _ = tx.rollback().await;
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
 
-    if tx
-        .release_reservation(updated.reservation_id)
-        .await
-        .is_err()
-    {
+    if let Err(e) = tx.release_reservation(updated.reservation_id).await {
         let _ = tx.rollback().await;
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
 
-    let outbox = OutboxEventRow {
+    let event = OutboxEventRow {
         id: Uuid::now_v7(),
-        topic: "order.cancelled".to_string(),
-        payload: json!({ "order_id": updated.id }),
+        topic: "order.cancelled".to_owned(),
+        payload: json!({
+            "order_id": updated.id,
+        }),
     };
-    if tx.append_outbox_event(&outbox).await.is_err() {
+    if let Err(e) = tx.append_outbox_event(&event).await {
         let _ = tx.rollback().await;
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
 
-    let actor_str = format!("staff:{actor_id}");
-    let subject_str = format!("order:{}", updated.id);
-    let _ = tx
-        .insert_audit(&AuditEvent {
-            actor: &actor_str,
-            action: "order.cancel",
-            subject: Some(&subject_str),
-            payload: None,
-        })
-        .await;
-
-    if tx.commit().await.is_err() {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let actor_str = actor_id.to_string();
+    let subject_str = updated.id.to_string();
+    let audit = AuditEvent {
+        actor: &actor_str,
+        action: "order.cancelled",
+        subject: Some(&subject_str),
+        payload: None,
+    };
+    if let Err(e) = tx.insert_audit(&audit).await {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
 
+    if let Err(e) = tx.commit().await {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
     (StatusCode::OK, Json(OrderResponse::from(updated))).into_response()
 }
 
 /// `GET /v1/outbox` — lists transactional outbox events.
-pub(crate) async fn list_outbox_route(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(resp) = require_permission(
+pub async fn list_outbox_route(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let actor_id = match authenticate_session(&state, &headers).await {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    if let Err(r) = authorize_user(
         &state,
-        &headers,
+        actor_id,
         Permission::AuditRead,
         ResourceRef::Headquarters,
     )
     .await
     {
-        return resp;
+        return r;
     }
-
     let mut tx = match state.store().begin().await {
-        Ok(tx) => tx,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(t) => t,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     let rows = match tx.list_outbox_events().await {
         Ok(r) => r,
-        Err(_) => {
+        Err(e) => {
             let _ = tx.rollback().await;
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
     let _ = tx.commit().await;
-
-    let items: Vec<OutboxResponse> = rows
+    let body: Vec<OutboxEventResponse> = rows
         .into_iter()
-        .map(|r| OutboxResponse {
+        .map(|r| OutboxEventResponse {
             id: r.id,
             topic: r.topic,
             payload: r.payload,
         })
         .collect();
-    (StatusCode::OK, Json(json!({ "events": items }))).into_response()
+    (StatusCode::OK, Json(json!({ "events": body }))).into_response()
 }
 
-/// `GET /v1/audit` — lists recent audit events.
-pub(crate) async fn list_audit_route(
+/// `GET /v1/audit` — lists recent audit events (`audit.read` permission required).
+pub async fn list_audit_route(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<AuditQuery>,
 ) -> Response {
-    if let Err(resp) = require_permission(
+    let actor_id = match authenticate_session(&state, &headers).await {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    if let Err(r) = authorize_user(
         &state,
-        &headers,
+        actor_id,
         Permission::AuditRead,
         ResourceRef::Headquarters,
     )
     .await
     {
-        return resp;
+        return r;
     }
-
+    let limit = query.limit.unwrap_or(50).clamp(1, 500);
     let mut tx = match state.store().begin().await {
-        Ok(tx) => tx,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(t) => t,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
-    let rows = match tx.list_audit_records(100).await {
+    let rows = match tx.list_audit_records(limit).await {
         Ok(r) => r,
-        Err(_) => {
+        Err(e) => {
             let _ = tx.rollback().await;
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
     let _ = tx.commit().await;
-
-    let items: Vec<AuditResponse> = rows
+    let body: Vec<AuditRecordResponse> = rows
         .into_iter()
-        .map(|r| AuditResponse {
+        .map(|r| AuditRecordResponse {
             id: r.id,
             actor: r.actor,
             action: r.action,
             subject: r.subject,
         })
         .collect();
-    (StatusCode::OK, Json(json!({ "events": items }))).into_response()
+    (StatusCode::OK, Json(json!({ "events": body }))).into_response()
 }
