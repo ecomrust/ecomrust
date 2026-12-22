@@ -20,6 +20,7 @@ rust-version = "1.98"
 [workspace.dependencies]
 # Internal path crates
 kernel = { path = "crates/kernel" }
+kernel-api = { path = "crates/kernel-api" }
 storage-contract = { path = "crates/storage-contract" }
 storage-postgres = { path = "crates/storage-postgres" }
 observability = { path = "crates/observability" }

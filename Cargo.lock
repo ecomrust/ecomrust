@@ -139,7 +139,6 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "password-hash",
- "sha2 0.11.3",
 ]
 
 [[package]]
@@ -689,9 +688,21 @@ name = "ecomrust-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "auth-email",
+ "axum",
+ "base64 0.23.1",
  "clap",
+ "kernel",
+ "kernel-api",
+ "plugin-host",
  "serde_json",
+ "sha2 0.11.3",
+ "storage-contract",
+ "storage-postgres",
+ "time",
  "tokio",
+ "uuid",
+ "wat",
 ]
 
 [[package]]
@@ -1235,7 +1246,6 @@ dependencies = [
  "auth-email",
  "getrandom 0.4.4",
  "observability",
- "serde",
  "sha2 0.11.3",
  "storage-contract",
  "storage-postgres",

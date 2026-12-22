@@ -9,7 +9,6 @@ rust-version.workspace = true
 [dependencies]
 argon2.workspace = true
 password-hash.workspace = true
-sha2.workspace = true
 
 [lints]
 workspace = true
