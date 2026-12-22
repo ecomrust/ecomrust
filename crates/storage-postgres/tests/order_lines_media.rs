@@ -345,3 +345,129 @@ fn line(
         fulfilled_at: None,
     }
 }
+
+async fn seed_line_order(
+    store: &PgStore,
+    state_after: Option<(&str, Option<&str>)>,
+) -> (OrderRow, OrderLineRow) {
+    let vendor_id = Uuid::now_v7();
+    let product = fake_product(vendor_id, 500);
+    let warehouse = fake_warehouse(vendor_id);
+    let order = draft_order(vendor_id);
+    let stored = line(order.id, &product, &warehouse, 1, 500, None);
+
+    let mut tx = StoragePort::begin(store)
+        .await
+        .unwrap_or_else(|e| panic!("begin seed: {e}"));
+    CatalogInventoryPort::create_product(&mut tx, &product)
+        .await
+        .unwrap_or_else(|e| panic!("create product: {e}"));
+    CatalogInventoryPort::create_warehouse(&mut tx, &warehouse)
+        .await
+        .unwrap_or_else(|e| panic!("create warehouse: {e}"));
+    let created = OrderOutboxPort::create_order(&mut tx, &order)
+        .await
+        .unwrap_or_else(|e| panic!("create order: {e}"));
+    OrderOutboxPort::insert_order_line(&mut tx, &stored)
+        .await
+        .unwrap_or_else(|e| panic!("insert line: {e}"));
+    let order = if let Some((next_state, fulfillment_ref)) = state_after {
+        OrderOutboxPort::transition_order_state(
+            &mut tx,
+            storage_contract::OrderTransition {
+                id: created.id,
+                expected_state: "draft",
+                next_state,
+                payment_ref: None,
+                fulfillment_ref,
+                authorize_idempotency_key: None,
+                pay_idempotency_key: None,
+                fulfill_idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("transition: {e}"))
+        .unwrap_or_else(|| panic!("draft order must transition"))
+    } else {
+        created
+    };
+    StorageTx::commit(tx)
+        .await
+        .unwrap_or_else(|e| panic!("commit seed: {e}"));
+    (order, stored)
+}
+
+#[tokio::test]
+async fn line_fulfillment_columns_round_trip_and_backfill_only_fulfilled_orders() {
+    let (_schema, store) = migrated_store().await;
+    let (order, inserted) = seed_line_order(&store, None).await;
+
+    let mut tx = StoragePort::begin(&store)
+        .await
+        .unwrap_or_else(|e| panic!("begin read: {e}"));
+    let listed = OrderOutboxPort::list_order_lines(&mut tx, order.id)
+        .await
+        .unwrap_or_else(|e| panic!("list lines: {e}"));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].fulfillment_state, "open");
+    assert_eq!(listed[0].fulfillment_ref, None);
+    assert_eq!(listed[0].fulfilled_at, None);
+
+    let marked =
+        OrderOutboxPort::fulfill_open_line(&mut tx, order.id, inserted.id, "MANUAL-LINE-STORE")
+            .await
+            .unwrap_or_else(|e| panic!("fulfill line: {e}"))
+            .unwrap_or_else(|| panic!("open line must fulfill"));
+    assert_eq!(marked.fulfillment_state, "fulfilled");
+    assert_eq!(marked.fulfillment_ref.as_deref(), Some("MANUAL-LINE-STORE"));
+    assert!(marked.fulfilled_at.is_some());
+    let reread = OrderOutboxPort::list_order_lines(&mut tx, order.id)
+        .await
+        .unwrap_or_else(|e| panic!("reread lines: {e}"));
+    assert_eq!(reread, vec![marked]);
+    StorageTx::commit(tx)
+        .await
+        .unwrap_or_else(|e| panic!("commit fulfill: {e}"));
+
+    let (fulfilled_order, fulfilled_line) =
+        seed_line_order(&store, Some(("fulfilled", Some("SHIP-BACKFILL")))).await;
+    let (paid_order, paid_line) = seed_line_order(&store, Some(("paid", None))).await;
+
+    sqlx::query(
+        "UPDATE order_lines \
+         SET fulfillment_state = 'fulfilled', \
+             fulfillment_ref = orders.fulfillment_ref, \
+             fulfilled_at = orders.updated_at \
+         FROM orders \
+         WHERE order_lines.order_id = orders.id \
+           AND orders.state = 'fulfilled'",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap_or_else(|e| panic!("backfill: {e}"));
+
+    let mut tx = StoragePort::begin(&store)
+        .await
+        .unwrap_or_else(|e| panic!("begin backfill read: {e}"));
+    let fulfilled_lines = OrderOutboxPort::list_order_lines(&mut tx, fulfilled_order.id)
+        .await
+        .unwrap_or_else(|e| panic!("list fulfilled lines: {e}"));
+    assert_eq!(fulfilled_lines[0].id, fulfilled_line.id);
+    assert_eq!(fulfilled_lines[0].fulfillment_state, "fulfilled");
+    assert_eq!(
+        fulfilled_lines[0].fulfillment_ref.as_deref(),
+        Some("SHIP-BACKFILL")
+    );
+    assert!(fulfilled_lines[0].fulfilled_at.is_some());
+
+    let paid_lines = OrderOutboxPort::list_order_lines(&mut tx, paid_order.id)
+        .await
+        .unwrap_or_else(|e| panic!("list paid lines: {e}"));
+    assert_eq!(paid_lines[0].id, paid_line.id);
+    assert_eq!(paid_lines[0].fulfillment_state, "open");
+    assert_eq!(paid_lines[0].fulfillment_ref, None);
+    assert_eq!(paid_lines[0].fulfilled_at, None);
+    StorageTx::rollback(tx)
+        .await
+        .unwrap_or_else(|e| panic!("rollback backfill read: {e}"));
+}
