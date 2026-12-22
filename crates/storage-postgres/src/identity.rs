@@ -168,6 +168,32 @@ impl IdentityPort for PgTx {
         Ok(row.map(|(user_id,)| user_id))
     }
 
+    async fn find_live_session(
+        &mut self,
+        token_hash: &[u8],
+    ) -> Result<Option<(Uuid, Uuid)>, PersistError> {
+        if token_hash.is_empty() {
+            return Err(PersistError::other(std::io::Error::other(
+                "session digest is empty",
+            )));
+        }
+        let tx = self.tx_mut()?;
+        let row: Option<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT s.id, s.user_id
+             FROM sessions AS s
+             INNER JOIN users AS u ON u.id = s.user_id
+             WHERE s.token_hash = $1
+               AND s.revoked_at IS NULL
+               AND s.expires_at > now()
+               AND u.status = 'active'",
+        )
+        .bind(token_hash)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(row)
+    }
+
     async fn list_permission_keys(&mut self, user_id: Uuid) -> Result<Vec<String>, PersistError> {
         let tx = self.tx_mut()?;
         let rows: Vec<(String,)> = sqlx::query_as(

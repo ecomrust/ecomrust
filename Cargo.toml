@@ -68,6 +68,7 @@ zeroize = { version = "=1.9.2" }
 argon2 = { version = "=0.6.0", features = ["alloc", "password-hash", "getrandom"] }
 password-hash = { version = "=0.6.1" }
 sha2 = { version = "=0.11.3" }
+getrandom = { version = "=0.4.4" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

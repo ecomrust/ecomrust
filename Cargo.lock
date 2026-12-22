@@ -823,7 +823,11 @@ dependencies = [
 name = "kernel"
 version = "0.1.0"
 dependencies = [
+ "auth-email",
+ "getrandom 0.4.4",
+ "observability",
  "serde",
+ "sha2",
  "storage-contract",
  "storage-postgres",
  "thiserror",

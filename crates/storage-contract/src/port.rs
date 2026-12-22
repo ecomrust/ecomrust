@@ -171,6 +171,15 @@ pub trait IdentityPort: Send {
         token_hash: &[u8],
     ) -> impl Future<Output = Result<Option<Uuid>, PersistError>> + Send;
 
+    /// Returns the session id and user id for a live session digest.
+    ///
+    /// The filters match [`Self::load_session_by_token_hash`]. The session row
+    /// still does not store permission keys.
+    fn find_live_session(
+        &mut self,
+        token_hash: &[u8],
+    ) -> impl Future<Output = Result<Option<(Uuid, Uuid)>, PersistError>> + Send;
+
     /// Reads permission keys attached to the user's roles.
     ///
     /// The list is source data. It is not an allow or deny decision.

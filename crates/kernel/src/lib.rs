@@ -8,12 +8,14 @@
 
 pub mod audit;
 pub mod error;
+pub mod identity;
 pub mod metadata;
 pub mod rbac;
 
 pub use error::KernelError;
+pub use identity::{IssuedSession, login, logout};
 pub use metadata::{persist_metadata, record_boot_audit};
-pub use rbac::{authorize, grants_from_stored_keys, union_grants, Access, Permission, ResourceRef};
+pub use rbac::{Access, Permission, ResourceRef, authorize, grants_from_stored_keys, union_grants};
 
 #[cfg(test)]
 mod tests {

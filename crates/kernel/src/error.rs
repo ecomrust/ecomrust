@@ -18,6 +18,13 @@ pub enum KernelError {
         source: PersistError,
     },
 
+    /// Email and password did not produce a session.
+    ///
+    /// The same error covers an unknown email, a wrong password, and a
+    /// disabled account so callers cannot tell those cases apart.
+    #[error("invalid credentials")]
+    InvalidCredentials,
+
     /// The closed catalog or the caller's current scope refused the action.
     #[error("access denied")]
     Denied,

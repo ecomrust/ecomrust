@@ -13,6 +13,10 @@ thiserror.workspace = true
 serde.workspace = true
 uuid.workspace = true
 time.workspace = true
+auth-email.workspace = true
+observability.workspace = true
+sha2.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 # Integration tests use the Postgres adapter; kernel itself has no DB driver dep.
