@@ -1087,6 +1087,42 @@ async fn create_vendor(store: &storage_postgres::PgStore, hq: &str, name: &str) 
         .expect("uuid")
 }
 
+/// Creates a warehouse-scoped staff member through HQ and returns a session cookie.
+async fn warehouse_staff_cookie(
+    store: &storage_postgres::PgStore,
+    hq: &str,
+    warehouse_id: &str,
+    permissions: &[&str],
+) -> String {
+    let address = format!("wh-ord-{}@example.test", Uuid::now_v7().simple());
+    let created = oneshot(
+        store,
+        "POST",
+        &format!("/v1/warehouses/{warehouse_id}/employees"),
+        Some(hq),
+        Some(
+            &json!({
+                "email": address,
+                "password": PASSWORD,
+                "permissions": permissions,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, 201, "warehouse staff must be created");
+    let login = oneshot(
+        store,
+        "POST",
+        "/v1/session",
+        None,
+        Some(&json!({"email": address, "password": PASSWORD}).to_string()),
+    )
+    .await;
+    assert_eq!(login.status, 204);
+    session_cookie(login.set_cookie.as_deref().expect("cookie"))
+}
+
 /// Creates a vendor-scoped staff member through HQ and returns a session cookie.
 async fn vendor_staff_cookie(
     store: &storage_postgres::PgStore,
@@ -2434,6 +2470,192 @@ async fn one_fulfillment_request_marks_both_named_lines_and_leaves_the_third_ope
     );
     assert_eq!(
         line_by_warehouse(&fulfilled, &warehouse_c)["fulfillment_state"],
+        "open"
+    );
+}
+
+async fn read_order_as_hq(store: &storage_postgres::PgStore, hq: &str, order_id: &str) -> Value {
+    let read = oneshot(
+        store,
+        "GET",
+        &format!("/v1/orders/{order_id}"),
+        Some(hq),
+        None,
+    )
+    .await;
+    assert_eq!(read.status, 200, "headquarters must read the order");
+    serde_json::from_slice(&read.body).expect("order json")
+}
+
+#[tokio::test]
+async fn warehouse_staff_fulfill_only_lines_in_their_warehouse_binding() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Warehouse Scope Vendor").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-WS-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-WS-002", 8).await;
+
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-wh-scope-1",
+        "place-wh-scope-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+    let line_b = line_by_warehouse(&paid, &warehouse_b)["id"]
+        .as_str()
+        .expect("line b")
+        .to_owned();
+
+    let staff_a = warehouse_staff_cookie(
+        &store,
+        &cookie,
+        &warehouse_a,
+        &["order.write", "order.read"],
+    )
+    .await;
+
+    let own = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfillments"),
+        Some(&staff_a),
+        Some(
+            &json!({
+                "fulfillment_ref": "MANUAL-WH-A",
+                "line_ids": [line_a],
+                "idempotency_key": "wh-scope-own"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        own.status, 200,
+        "warehouse staff must fulfill a line in their binding"
+    );
+    let after_own = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(
+        line_by_warehouse(&after_own, &warehouse_a)["fulfillment_state"],
+        "fulfilled"
+    );
+    assert_eq!(
+        line_by_warehouse(&after_own, &warehouse_b)["fulfillment_state"],
+        "open"
+    );
+
+    let foreign = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfillments"),
+        Some(&staff_a),
+        Some(
+            &json!({
+                "fulfillment_ref": "MANUAL-WH-B",
+                "line_ids": [line_b],
+                "idempotency_key": "wh-scope-foreign"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        foreign.status, 403,
+        "warehouse staff must not fulfill another warehouse line"
+    );
+    let after_foreign = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(
+        line_by_warehouse(&after_foreign, &warehouse_a)["fulfillment_state"],
+        "fulfilled"
+    );
+    assert_eq!(
+        line_by_warehouse(&after_foreign, &warehouse_b)["fulfillment_state"],
+        "open"
+    );
+
+    let hq_fulfill = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfillments"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "fulfillment_ref": "MANUAL-WH-HQ",
+                "line_ids": [line_b],
+                "idempotency_key": "wh-scope-hq"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        hq_fulfill.status, 200,
+        "headquarters must still fulfill either line"
+    );
+}
+
+#[tokio::test]
+async fn vendor_bound_staff_with_order_write_fulfill_a_line_on_that_vendor_order() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, LINE_FULFILL_PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Vendor Scope Fulfill").await;
+    let (product_a, warehouse_a) = seed_catalog(&store, &cookie, vendor, "SKU-VS-001", 8).await;
+    let (product_b, warehouse_b) = seed_catalog(&store, &cookie, vendor, "SKU-VS-002", 8).await;
+
+    let (order_id, paid) = paid_multiline_order(
+        &store,
+        &cookie,
+        vendor,
+        "draft-vendor-scope-1",
+        "place-vendor-scope-1",
+        json!([
+            {"product_id": product_a, "warehouse_id": warehouse_a, "quantity": 1},
+            {"product_id": product_b, "warehouse_id": warehouse_b, "quantity": 1}
+        ]),
+    )
+    .await;
+    let line_a = line_by_warehouse(&paid, &warehouse_a)["id"]
+        .as_str()
+        .expect("line a")
+        .to_owned();
+
+    let vendor_staff =
+        vendor_staff_cookie(&store, &cookie, vendor, &["order.write", "order.read"]).await;
+    let fulfill = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{order_id}/fulfillments"),
+        Some(&vendor_staff),
+        Some(
+            &json!({
+                "fulfillment_ref": "MANUAL-VENDOR-SCOPE",
+                "line_ids": [line_a],
+                "idempotency_key": "vendor-scope-1"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        fulfill.status, 200,
+        "vendor-bound staff must fulfill a line on that vendor order"
+    );
+    let after = read_order_as_hq(&store, &cookie, &order_id).await;
+    assert_eq!(
+        line_by_warehouse(&after, &warehouse_a)["fulfillment_state"],
+        "fulfilled"
+    );
+    assert_eq!(
+        line_by_warehouse(&after, &warehouse_b)["fulfillment_state"],
         "open"
     );
 }

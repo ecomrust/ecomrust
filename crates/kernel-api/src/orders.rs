@@ -16,7 +16,10 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::catalog::{ORDER_RESERVATION_TTL_SECONDS, authenticate_session, authorize_user};
+use crate::catalog::{
+    ORDER_RESERVATION_TTL_SECONDS, authenticate_session, authorize_fulfillment_warehouses,
+    authorize_user, require_order_write,
+};
 
 pub(crate) fn error_response(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
@@ -985,14 +988,7 @@ pub async fn fulfill_lines_route(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
-    if let Err(r) = authorize_user(
-        &state,
-        actor_id,
-        Permission::OrderWrite,
-        ResourceRef::Vendor(current.vendor_id),
-    )
-    .await
-    {
+    if let Err(r) = require_order_write(&state, actor_id).await {
         let _ = tx.rollback().await;
         return r;
     }
@@ -1011,6 +1007,24 @@ pub async fn fulfill_lines_route(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
+    let mut requested_warehouses = Vec::with_capacity(req.line_ids.len());
+    for line_id in &req.line_ids {
+        let Some(line) = lines.iter().find(|line| line.id == *line_id) else {
+            let _ = tx.rollback().await;
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "line is not on this order",
+            );
+        };
+        requested_warehouses.push(line.warehouse_id);
+    }
+    if let Err(r) =
+        authorize_fulfillment_warehouses(&state, actor_id, current.vendor_id, &requested_warehouses)
+            .await
+    {
+        let _ = tx.rollback().await;
+        return r;
+    }
     for line_id in &req.line_ids {
         let Some(line) = lines.iter().find(|line| line.id == *line_id) else {
             let _ = tx.rollback().await;
