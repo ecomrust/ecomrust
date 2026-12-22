@@ -797,3 +797,188 @@ async fn shipping_quote_replace_rejection_and_combined_total() {
         .collect();
     assert!(topics.iter().all(|topic| !topic.contains("shipping")));
 }
+
+#[tokio::test]
+async fn draft_replace_and_place_keep_promotion_and_shipping() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, PERMISSIONS).await;
+    let vendor = create_vendor(&store, &cookie, "Draft Adjust Vendor").await;
+    let (product_id, warehouse_id) =
+        seed_catalog(&store, &cookie, vendor, "SKU-DRAFT-ADJ", 2000).await;
+    let cheap: Value = serde_json::from_slice(
+        &oneshot(
+            &store,
+            "POST",
+            "/v1/products",
+            Some(&cookie),
+            Some(
+                &json!({
+                    "vendor_id": vendor,
+                    "sku": "SKU-DRAFT-CHEAP",
+                    "title": "Fake cheap product",
+                    "currency": "USD",
+                    "price_minor": 300
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .body,
+    )
+    .expect("json");
+    let cheap_id = cheap["id"].as_str().expect("cheap id").to_owned();
+    let inv = oneshot(
+        &store,
+        "PUT",
+        &format!("/v1/inventory/{warehouse_id}/{cheap_id}"),
+        Some(&cookie),
+        Some(&json!({ "on_hand": 10 }).to_string()),
+    )
+    .await;
+    assert_eq!(inv.status, 200);
+
+    let draft = oneshot(
+        &store,
+        "POST",
+        "/v1/order-drafts",
+        Some(&cookie),
+        Some(&json!({"vendor_id": vendor, "idempotency_key": "draft-adj-1"}).to_string()),
+    )
+    .await;
+    assert_eq!(draft.status, 201);
+    let draft_body: Value = serde_json::from_slice(&draft.body).expect("json");
+    let draft_id = draft_body["id"].as_str().expect("draft id").to_owned();
+
+    let lined = oneshot(
+        &store,
+        "PUT",
+        &format!("/v1/order-drafts/{draft_id}"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "lines": [{
+                    "product_id": product_id,
+                    "warehouse_id": warehouse_id,
+                    "quantity": 1
+                }]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(lined.status, 200);
+
+    assert_eq!(
+        create_promotion(&store, &cookie, vendor, "SAVE500", "fixed", 500, true)
+            .await
+            .status,
+        201
+    );
+    assert_eq!(
+        create_rate(&store, &cookie, vendor, "STANDARD", 500, "USD", true)
+            .await
+            .status,
+        201
+    );
+    assert_eq!(
+        apply_code(&store, &cookie, &draft_id, "SAVE500")
+            .await
+            .status,
+        200
+    );
+    let quoted = quote_method(&store, &cookie, &draft_id, "STANDARD").await;
+    assert_eq!(quoted.status, 200);
+    let quoted_body: Value = serde_json::from_slice(&quoted.body).expect("json");
+    let promotion_id = quoted_body["promotion_id"].clone();
+    let quote_id = quoted_body["shipping_quote_id"].clone();
+
+    let replaced = oneshot(
+        &store,
+        "PUT",
+        &format!("/v1/order-drafts/{draft_id}"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "lines": [{
+                    "product_id": product_id,
+                    "warehouse_id": warehouse_id,
+                    "quantity": 2
+                }]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(replaced.status, 200);
+    let replaced_body: Value = serde_json::from_slice(&replaced.body).expect("json");
+    assert_eq!(replaced_body["subtotal_minor"], 4000);
+    assert_eq!(replaced_body["tax_minor"], 400);
+    assert_eq!(replaced_body["discount_minor"], 500);
+    assert_eq!(replaced_body["shipping_minor"], 500);
+    assert_eq!(replaced_body["promotion_id"], promotion_id);
+    assert_eq!(replaced_body["shipping_quote_id"], quote_id);
+    assert_eq!(replaced_body["total_minor"], 4400);
+
+    let capped = oneshot(
+        &store,
+        "PUT",
+        &format!("/v1/order-drafts/{draft_id}"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "lines": [{
+                    "product_id": cheap_id,
+                    "warehouse_id": warehouse_id,
+                    "quantity": 1
+                }]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(capped.status, 200);
+    let capped_body: Value = serde_json::from_slice(&capped.body).expect("json");
+    assert_eq!(capped_body["subtotal_minor"], 300);
+    assert_eq!(capped_body["discount_minor"], 300);
+    assert_eq!(capped_body["tax_minor"], 30);
+    assert_eq!(capped_body["shipping_minor"], 500);
+    assert_eq!(capped_body["total_minor"], 530);
+
+    let restored = oneshot(
+        &store,
+        "PUT",
+        &format!("/v1/order-drafts/{draft_id}"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "lines": [{
+                    "product_id": product_id,
+                    "warehouse_id": warehouse_id,
+                    "quantity": 1
+                }]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(restored.status, 200);
+
+    let placed = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/order-drafts/{draft_id}/place"),
+        Some(&cookie),
+        Some(&json!({ "idempotency_key": "place-adj-1" }).to_string()),
+    )
+    .await;
+    assert_eq!(placed.status, 200);
+    let placed_body: Value = serde_json::from_slice(&placed.body).expect("json");
+    assert_eq!(placed_body["state"], "pending");
+    assert_eq!(placed_body["promotion_id"], promotion_id);
+    assert_eq!(placed_body["shipping_quote_id"], quote_id);
+    assert_eq!(placed_body["discount_minor"], 500);
+    assert_eq!(placed_body["shipping_minor"], 500);
+    assert_eq!(placed_body["subtotal_minor"], 2000);
+    assert_eq!(placed_body["tax_minor"], 200);
+    assert_eq!(placed_body["total_minor"], 2200);
+}
