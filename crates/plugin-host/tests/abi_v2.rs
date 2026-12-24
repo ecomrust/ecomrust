@@ -32,7 +32,7 @@ const ECHO_WAT: &str = r#"(module
 /// Oversized output: the compute export claims a 1 MiB result.
 const OVERSIZED_WAT: &str = r#"(module
   (memory (export "memory") 17)
-  (func (export "alloc") (param i32) (result i32) (i32.const 0))
+  (func (export "alloc") (param i32) (result i32) (i32.const 64))
   (func (export "echo") (param i32) (param i32) (result i64)
     (i64.or (i64.const 0) (i64.const 1048576)))
   (func (export "ecomrust_validate_config") (param i32) (param i32) (result i64)
@@ -42,7 +42,7 @@ const OVERSIZED_WAT: &str = r#"(module
 /// Out-of-bounds output: pointer past the end of memory.
 const OOB_WAT: &str = r#"(module
   (memory (export "memory") 1)
-  (func (export "alloc") (param i32) (result i32) (i32.const 0))
+  (func (export "alloc") (param i32) (result i32) (i32.const 64))
   (func (export "echo") (param i32) (param i32) (result i64)
     (i64.or (i64.shl (i64.const 4000000) (i64.const 32)) (i64.const 16)))
   (func (export "ecomrust_validate_config") (param i32) (param i32) (result i64)
@@ -52,7 +52,7 @@ const OOB_WAT: &str = r#"(module
 /// Infinite loop in the compute export: must stop on the fuel budget, never hang.
 const LOOP_WAT: &str = r#"(module
   (memory (export "memory") 1)
-  (func (export "alloc") (param i32) (result i32) (i32.const 0))
+  (func (export "alloc") (param i32) (result i32) (i32.const 64))
   (func (export "echo") (param i32) (param i32) (result i64)
     (loop $spin (br $spin))
     (i64.const 0))
