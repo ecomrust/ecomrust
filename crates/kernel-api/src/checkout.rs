@@ -1,8 +1,8 @@
 //! Unauthenticated storefront guest checkout.
 
 use axum::Json;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -25,6 +25,8 @@ pub(crate) const MAX_EMAIL_LEN: usize = 254;
 pub(crate) const MAX_IDEMPOTENCY_KEY_LEN: usize = 200;
 /// Maximum number of lines accepted in a single guest checkout cart.
 pub(crate) const MAX_CHECKOUT_LINES: usize = 100;
+/// Request header carrying the shopper email for guest confirmation reads.
+pub(crate) const GUEST_EMAIL_HEADER: &str = "x-ecom-guest-email";
 
 /// Public guest checkout request body.
 ///
@@ -573,6 +575,56 @@ pub(crate) async fn place_guest_checkout_route(
     (
         StatusCode::CREATED,
         Json(ShopperOrderView::from_stored(created, stored_lines)),
+    )
+        .into_response()
+}
+
+/// `GET /v1/store/orders/{id}` — unauthenticated guest order confirmation read.
+pub(crate) async fn get_guest_order_route(
+    State(state): State<AppState>,
+    Path(order_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(email) = headers
+        .get(GUEST_EMAIL_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(normalize_email)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let mut tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+
+    let order = match tx.get_order(order_id).await {
+        Ok(Some(order)) if order.guest_email.as_deref() == Some(email.as_str()) => order,
+        Ok(_) => {
+            let _ = tx.rollback().await;
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return storage_failure("get_order", &err);
+        }
+    };
+
+    let stored_lines = match tx.list_order_lines(order.id).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return storage_failure("list_order_lines", &err);
+        }
+    };
+
+    if let Err(err) = tx.commit().await {
+        return storage_failure("commit", &err);
+    }
+
+    (
+        StatusCode::OK,
+        Json(ShopperOrderView::from_stored(order, stored_lines)),
     )
         .into_response()
 }

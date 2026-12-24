@@ -169,6 +169,8 @@ pub struct OrderResponse {
     /// Line returns. Present on get and return responses; omitted elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub returns: Option<Vec<OrderReturnResponse>>,
+    /// Normalized shopper email for guest-checkout orders; `null` for staff-created orders.
+    pub guest_email: Option<String>,
 }
 
 /// Return JSON DTO.
@@ -274,6 +276,7 @@ impl From<OrderRow> for OrderResponse {
             shipping_quote_id: r.shipping_quote_id,
             refunded_minor: r.refunded_minor,
             returns: None,
+            guest_email: r.guest_email,
         }
     }
 }

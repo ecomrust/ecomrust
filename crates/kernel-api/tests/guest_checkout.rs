@@ -4,7 +4,9 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use common::{migrated_store, oneshot, oneshot_bootstrap, session_cookie};
+use common::{
+    migrated_store, oneshot, oneshot_bootstrap, oneshot_with_guest_email, session_cookie,
+};
 use serde_json::{Value, json};
 use storage_postgres::sqlx::{self, Row};
 use uuid::Uuid;
@@ -1877,4 +1879,317 @@ async fn concurrent_same_key_creates_one_order() {
     )
     .await;
     assert_eq!(no_stock.status, 409);
+}
+
+#[tokio::test]
+async fn confirmation_read_requires_email() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, ALL_PERMS).await;
+
+    let vendor_id = create_vendor(&store, &cookie, "Fake Confirm Vendor").await;
+    let (product_id, _) = create_product(
+        &store,
+        &cookie,
+        vendor_id,
+        "SKU-CONFIRM-1",
+        "USD",
+        1000,
+        json!([]),
+    )
+    .await;
+    let wh_id = create_warehouse(&store, &cookie, vendor_id, "WH-CONFIRM-1").await;
+    set_stock(&store, &cookie, wh_id, product_id, 10).await;
+
+    let checkout = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "confirm-me@example.test",
+                "idempotency_key": "confirm-guest-001",
+                "lines": [{"product_id": product_id, "quantity": 2}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(checkout.status, 201);
+    let checkout_body: Value = serde_json::from_slice(&checkout.body).expect("json");
+    let guest_order_id = checkout_body["id"].as_str().expect("id");
+
+    // Create a staff order to verify confirmation read hides staff orders as empty 404.
+    let staff = oneshot(
+        &store,
+        "POST",
+        "/v1/orders",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "warehouse_id": wh_id,
+                "product_id": product_id,
+                "quantity": 1,
+                "idempotency_key": "confirm-staff-001"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(staff.status, 201);
+    let staff_body: Value = serde_json::from_slice(&staff.body).expect("staff json");
+    let staff_order_id = staff_body["id"].as_str().expect("staff id");
+
+    // Matching header (differently cased + spaces) returns 200 and identical shopper JSON.
+    let ok = oneshot_with_guest_email(
+        &store,
+        "GET",
+        &format!("/v1/store/orders/{guest_order_id}"),
+        None,
+        Some("  CONFIRM-ME@Example.TEST "),
+        None,
+    )
+    .await;
+    assert_eq!(ok.status, 200);
+    let ok_body: Value = serde_json::from_slice(&ok.body).expect("ok json");
+    assert_shopper_order_keys(&ok_body);
+    assert_eq!(ok_body, checkout_body);
+
+    // Staff cookie on matching GET does not change status or shopper JSON keys.
+    let with_cookie = oneshot_with_guest_email(
+        &store,
+        "GET",
+        &format!("/v1/store/orders/{guest_order_id}"),
+        Some(&cookie),
+        Some("confirm-me@example.test"),
+        None,
+    )
+    .await;
+    assert_eq!(with_cookie.status, 200);
+    let cookie_body: Value = serde_json::from_slice(&with_cookie.body).expect("cookie json");
+    assert_shopper_order_keys(&cookie_body);
+    assert_eq!(cookie_body, checkout_body);
+
+    // Missing header, wrong email, un-normalizable email, random id, and staff order id all return identical empty 404.
+    let random_id = Uuid::now_v7();
+    let fail_cases = [
+        (
+            "missing header",
+            format!("/v1/store/orders/{guest_order_id}"),
+            None,
+        ),
+        (
+            "wrong email",
+            format!("/v1/store/orders/{guest_order_id}"),
+            Some("other@example.test"),
+        ),
+        (
+            "invalid email",
+            format!("/v1/store/orders/{guest_order_id}"),
+            Some("not-an-email"),
+        ),
+        (
+            "random order id",
+            format!("/v1/store/orders/{random_id}"),
+            Some("confirm-me@example.test"),
+        ),
+        (
+            "staff order id",
+            format!("/v1/store/orders/{staff_order_id}"),
+            Some("confirm-me@example.test"),
+        ),
+    ];
+
+    let mut fail_bodies: Vec<Vec<u8>> = Vec::new();
+    for (label, uri, header) in fail_cases {
+        let resp = oneshot_with_guest_email(&store, "GET", &uri, None, header, None).await;
+        assert_eq!(resp.status, 404, "fail case {label} must return 404");
+        assert!(
+            resp.body.is_empty(),
+            "fail case {label} must have empty body"
+        );
+        fail_bodies.push(resp.body);
+    }
+    for body in &fail_bodies[1..] {
+        assert_eq!(body, &fail_bodies[0]);
+    }
+}
+
+#[tokio::test]
+async fn staff_reads_show_guest_email() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, ALL_PERMS).await;
+
+    let vendor_id = create_vendor(&store, &cookie, "Fake Staff Read Vendor").await;
+    let (product_id, _) = create_product(
+        &store,
+        &cookie,
+        vendor_id,
+        "SKU-STAFF-READ-1",
+        "USD",
+        1000,
+        json!([]),
+    )
+    .await;
+    let wh_id = create_warehouse(&store, &cookie, vendor_id, "WH-STAFF-READ-1").await;
+    set_stock(&store, &cookie, wh_id, product_id, 10).await;
+
+    // Place one guest order and one staff order.
+    let guest_resp = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "Operator-Visible@Example.TEST",
+                "idempotency_key": "staff-read-guest-001",
+                "lines": [{"product_id": product_id, "quantity": 1}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(guest_resp.status, 201);
+    let guest_body: Value = serde_json::from_slice(&guest_resp.body).expect("guest json");
+    let guest_id = guest_body["id"].as_str().expect("guest id");
+
+    let staff_resp = oneshot(
+        &store,
+        "POST",
+        "/v1/orders",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "warehouse_id": wh_id,
+                "product_id": product_id,
+                "quantity": 1,
+                "idempotency_key": "staff-read-staff-001"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(staff_resp.status, 201);
+    let staff_body: Value = serde_json::from_slice(&staff_resp.body).expect("staff json");
+    let staff_id = staff_body["id"].as_str().expect("staff id");
+
+    // Staff GET /v1/orders/{id} shows guest_email for guest order and null for staff order.
+    let get_guest = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/orders/{guest_id}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(get_guest.status, 200);
+    let get_guest_body: Value = serde_json::from_slice(&get_guest.body).expect("json");
+    assert_eq!(
+        get_guest_body["guest_email"],
+        "operator-visible@example.test"
+    );
+
+    let get_staff = oneshot(
+        &store,
+        "GET",
+        &format!("/v1/orders/{staff_id}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(get_staff.status, 200);
+    let get_staff_body: Value = serde_json::from_slice(&get_staff.body).expect("json");
+    assert!(get_staff_body["guest_email"].is_null());
+
+    // Staff GET /v1/orders list includes guest_email on the guest row and null on the staff row.
+    let list = oneshot(&store, "GET", "/v1/orders", Some(&cookie), None).await;
+    assert_eq!(list.status, 200);
+    let list_body: Value = serde_json::from_slice(&list.body).expect("list json");
+    let orders = list_body["orders"].as_array().expect("orders array");
+    let guest_row = orders
+        .iter()
+        .find(|o| o["id"] == guest_id)
+        .expect("guest order in list");
+    let staff_row = orders
+        .iter()
+        .find(|o| o["id"] == staff_id)
+        .expect("staff order in list");
+    assert_eq!(guest_row["guest_email"], "operator-visible@example.test");
+    assert!(staff_row["guest_email"].is_null());
+
+    // Shopper confirmation JSON still has exact shopper key set (email, no staff-only keys).
+    let confirm = oneshot_with_guest_email(
+        &store,
+        "GET",
+        &format!("/v1/store/orders/{guest_id}"),
+        None,
+        Some("operator-visible@example.test"),
+        None,
+    )
+    .await;
+    assert_eq!(confirm.status, 200);
+    let confirm_body: Value = serde_json::from_slice(&confirm.body).expect("confirm json");
+    assert_shopper_order_keys(&confirm_body);
+
+    // Anonymous calls to staff order, draft, payment, fulfillment, and return routes still return 401.
+    let closed_routes: Vec<(&str, String, Option<String>)> = vec![
+        ("GET", "/v1/orders".to_owned(), None),
+        ("GET", format!("/v1/orders/{guest_id}"), None),
+        (
+            "POST",
+            "/v1/order-drafts".to_owned(),
+            Some(json!({"vendor_id": vendor_id, "idempotency_key": "anon-d"}).to_string()),
+        ),
+        (
+            "POST",
+            format!("/v1/orders/{guest_id}/authorize"),
+            Some(json!({"payment_ref": "p1", "idempotency_key": "anon-a"}).to_string()),
+        ),
+        (
+            "POST",
+            format!("/v1/orders/{guest_id}/capture"),
+            Some(json!({"idempotency_key": "anon-c"}).to_string()),
+        ),
+        (
+            "POST",
+            format!("/v1/orders/{guest_id}/pay"),
+            Some(json!({"payment_ref": "p2", "idempotency_key": "anon-p"}).to_string()),
+        ),
+        (
+            "POST",
+            format!("/v1/orders/{guest_id}/fulfill"),
+            Some(json!({"fulfillment_ref": "f1", "idempotency_key": "anon-f"}).to_string()),
+        ),
+        (
+            "POST",
+            format!("/v1/orders/{guest_id}/fulfillments"),
+            Some(
+                json!({
+                    "fulfillment_ref": "f2",
+                    "line_ids": [],
+                    "idempotency_key": "anon-fl"
+                })
+                .to_string(),
+            ),
+        ),
+        (
+            "POST",
+            format!("/v1/orders/{guest_id}/returns"),
+            Some(
+                json!({
+                    "line_id": Uuid::now_v7(),
+                    "idempotency_key": "anon-r"
+                })
+                .to_string(),
+            ),
+        ),
+    ];
+
+    for (method, uri, body) in closed_routes {
+        let resp = oneshot(&store, method, &uri, None, body.as_deref()).await;
+        assert_eq!(resp.status, 401, "anonymous {method} {uri} must return 401");
+    }
 }

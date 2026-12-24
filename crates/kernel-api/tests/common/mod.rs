@@ -192,7 +192,29 @@ pub async fn oneshot(
     cookie: Option<&str>,
     json_body: Option<&str>,
 ) -> Call {
-    oneshot_with_bootstrap(store, method, uri, cookie, json_body, None, false).await
+    oneshot_with_headers(store, method, uri, cookie, None, json_body, None, false).await
+}
+
+/// Sends one request with an optional `x-ecom-guest-email` header and optional cookie.
+pub async fn oneshot_with_guest_email(
+    store: &PgStore,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    guest_email: Option<&str>,
+    json_body: Option<&str>,
+) -> Call {
+    oneshot_with_headers(
+        store,
+        method,
+        uri,
+        cookie,
+        guest_email,
+        json_body,
+        None,
+        false,
+    )
+    .await
 }
 
 /// Sends one request against an AppState that has the operator bootstrap token.
@@ -205,7 +227,7 @@ pub async fn oneshot_bootstrap_ready(
     cookie: Option<&str>,
     json_body: Option<&str>,
 ) -> Call {
-    oneshot_with_bootstrap(store, method, uri, cookie, json_body, None, true).await
+    oneshot_with_headers(store, method, uri, cookie, None, json_body, None, true).await
 }
 
 /// Sends one bootstrap request with `X-Ecom-Bootstrap` set to [`BOOTSTRAP_TOKEN`].
@@ -226,14 +248,16 @@ pub async fn oneshot_bootstrap_with(
     json_body: Option<&str>,
     token: &str,
 ) -> Call {
-    oneshot_with_bootstrap(store, method, uri, None, json_body, Some(token), true).await
+    oneshot_with_headers(store, method, uri, None, None, json_body, Some(token), true).await
 }
 
-async fn oneshot_with_bootstrap(
+#[allow(clippy::too_many_arguments)]
+async fn oneshot_with_headers(
     store: &PgStore,
     method: &str,
     uri: &str,
     cookie: Option<&str>,
+    guest_email: Option<&str>,
     json_body: Option<&str>,
     bootstrap: Option<&str>,
     install_expected: bool,
@@ -247,6 +271,9 @@ async fn oneshot_with_bootstrap(
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(raw) = cookie {
         builder = builder.header(COOKIE, raw);
+    }
+    if let Some(email) = guest_email {
+        builder = builder.header("x-ecom-guest-email", email);
     }
     if let Some(token) = bootstrap {
         builder = builder.header("x-ecom-bootstrap", token);
