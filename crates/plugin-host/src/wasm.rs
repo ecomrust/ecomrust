@@ -1,7 +1,15 @@
 //! Wasmtime-backed default-deny plugin sandbox with fuel, memory, and epoch limits.
+//!
+//! Two ABIs share one hardened engine:
+//!
+//! - `ecomrust.plugin.abi/v1`: a zero-argument `() -> i32` entrypoint, with host imports gated by capability.
+//! - `ecomrust.plugin.abi/v2`: JSON in, JSON out through linear memory. The module exports `memory`,
+//!   `alloc(i32) -> i32`, its compute entrypoint `(i32, i32) -> i64` (packed `(ptr << 32) | len`), and
+//!   `ecomrust_validate_config`. It imports nothing, so it has no capabilities.
 
 use std::collections::BTreeSet;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use wasmtime::{
     Config, Engine, ExternType, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
@@ -17,6 +25,27 @@ pub const DEFAULT_MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default maximum table elements per sandboxed plugin store.
 pub const DEFAULT_MAX_TABLE_ELEMENTS: usize = 1_024;
+
+/// Maximum JSON document the host writes into a v2 plugin (256 KiB).
+pub const MAX_JSON_INPUT_BYTES: usize = 256 * 1024;
+
+/// Maximum JSON document a v2 plugin may return (64 KiB).
+pub const MAX_JSON_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Wall-clock interval at which the shared engine epoch advances.
+const EPOCH_TICK: Duration = Duration::from_millis(10);
+
+/// Epoch ticks granted to one invocation before it is interrupted (about 1 second).
+const EPOCH_DEADLINE_TICKS: u64 = 100;
+
+/// Export name for the v2 allocator.
+pub const V2_ALLOC_EXPORT: &str = "alloc";
+
+/// Export name for the v2 linear memory.
+pub const V2_MEMORY_EXPORT: &str = "memory";
+
+/// Export name for the v2 config validator.
+pub const V2_VALIDATE_CONFIG_EXPORT: &str = "ecomrust_validate_config";
 
 /// Wasm binary magic header (`\0asm`).
 const WASM_MAGIC: &[u8; 4] = b"\0asm";
@@ -46,12 +75,33 @@ struct StoreState {
     limits: StoreLimits,
 }
 
-/// Builds a hardened Wasmtime engine with fuel metering and epoch interruption enabled.
-pub(crate) fn sandbox_engine() -> Result<Engine, PluginError> {
+static SANDBOX_ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
+
+fn build_sandbox_engine() -> Result<Engine, String> {
     let mut config = Config::new();
     config.consume_fuel(true);
     config.epoch_interruption(true);
-    Engine::new(&config).map_err(|err| PluginError::ExecutionFailed(err.to_string()))
+    let engine = Engine::new(&config).map_err(|err| err.to_string())?;
+    let ticker = engine.clone();
+    std::thread::Builder::new()
+        .name("ecomrust-plugin-epoch".to_string())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(EPOCH_TICK);
+                ticker.increment_epoch();
+            }
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(engine)
+}
+
+/// Returns the process-wide sandbox engine. Fuel metering and epoch interruption are enabled,
+/// and one background thread advances the epoch so deadlines fire.
+pub(crate) fn sandbox_engine() -> Result<Engine, PluginError> {
+    SANDBOX_ENGINE
+        .get_or_init(build_sandbox_engine)
+        .clone()
+        .map_err(PluginError::ExecutionFailed)
 }
 
 /// Verifies Wasm binary magic bytes and validates module structure with Wasmtime.
@@ -106,8 +156,122 @@ pub(crate) fn validate_module_for_sandbox(
     Ok(())
 }
 
-/// Instantiates and executes a plugin's exported `entrypoint: () -> i32` inside a
-/// fuel-, memory-, table-, and capability-bounded Wasmtime store.
+/// Validates a v2 module: no host imports at all, and the required exports are present.
+pub(crate) fn validate_module_v2(wasm_bytes: &[u8], entrypoint: &str) -> Result<(), PluginError> {
+    let engine = sandbox_engine()?;
+    let module = Module::new(&engine, wasm_bytes)
+        .map_err(|err| PluginError::InvalidArtifact(format!("wasm compilation failed: {err}")))?;
+
+    if let Some(import) = module.imports().next() {
+        return Err(PluginError::InvalidArtifact(format!(
+            "abi v2 plugins may not import host functions ('{}::{}')",
+            import.module(),
+            import.name()
+        )));
+    }
+
+    let has_func = |name: &str| {
+        module
+            .exports()
+            .any(|exp| exp.name() == name && matches!(exp.ty(), ExternType::Func(_)))
+    };
+    let has_memory = module
+        .exports()
+        .any(|exp| exp.name() == V2_MEMORY_EXPORT && matches!(exp.ty(), ExternType::Memory(_)));
+    if !has_memory {
+        return Err(PluginError::InvalidArtifact(format!(
+            "abi v2 plugin must export memory '{V2_MEMORY_EXPORT}'"
+        )));
+    }
+    for name in [V2_ALLOC_EXPORT, entrypoint, V2_VALIDATE_CONFIG_EXPORT] {
+        if !has_func(name) {
+            return Err(PluginError::InvalidArtifact(format!(
+                "abi v2 plugin must export function '{name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Instantiates a v2 module and calls `export` with the JSON `input`, returning the JSON output bytes.
+pub(crate) fn call_json_export_v2(
+    wasm_bytes: &[u8],
+    export: &str,
+    input: &[u8],
+) -> Result<Vec<u8>, PluginError> {
+    if input.len() > MAX_JSON_INPUT_BYTES {
+        return Err(PluginError::InputTooLarge);
+    }
+    validate_module_v2(wasm_bytes, export)?;
+
+    let engine = sandbox_engine()?;
+    let module = Module::new(&engine, wasm_bytes)
+        .map_err(|err| PluginError::InvalidArtifact(format!("wasm compilation failed: {err}")))?;
+    let limits = ExecutionLimits::default();
+    let store_limits = StoreLimitsBuilder::new()
+        .memory_size(limits.max_memory_bytes)
+        .table_elements(limits.max_table_elements)
+        .instances(1)
+        .tables(2)
+        .memories(1)
+        .build();
+    let mut store = Store::new(
+        &engine,
+        StoreState {
+            limits: store_limits,
+        },
+    );
+    store.limiter(|state| &mut state.limits);
+    store
+        .set_fuel(limits.fuel)
+        .map_err(|err| PluginError::ExecutionFailed(err.to_string()))?;
+    store.set_epoch_deadline(EPOCH_DEADLINE_TICKS);
+
+    let linker: Linker<StoreState> = Linker::new(&engine);
+    let instance = linker
+        .instantiate(&mut store, &module)
+        .map_err(map_call_error)?;
+    let memory = instance
+        .get_memory(&mut store, V2_MEMORY_EXPORT)
+        .ok_or_else(|| PluginError::InvalidArtifact("missing memory export".to_string()))?;
+    let alloc = instance
+        .get_typed_func::<i32, i32>(&mut store, V2_ALLOC_EXPORT)
+        .map_err(|err| PluginError::InvalidArtifact(format!("alloc signature: {err}")))?;
+    let func = instance
+        .get_typed_func::<(i32, i32), i64>(&mut store, export)
+        .map_err(|err| {
+            PluginError::InvalidArtifact(format!("export '{export}' signature: {err}"))
+        })?;
+
+    let input_len = i32::try_from(input.len()).map_err(|_| PluginError::InputTooLarge)?;
+    let input_ptr = alloc.call(&mut store, input_len).map_err(map_call_error)?;
+    let input_offset = usize::try_from(input_ptr)
+        .map_err(|_| PluginError::ExecutionFailed("negative allocation".to_string()))?;
+    memory
+        .write(&mut store, input_offset, input)
+        .map_err(|err| PluginError::ExecutionFailed(format!("input write failed: {err}")))?;
+
+    let packed = func
+        .call(&mut store, (input_ptr, input_len))
+        .map_err(map_call_error)?;
+    let packed = packed.cast_unsigned();
+    let out_offset = usize::try_from(packed >> 32)
+        .map_err(|_| PluginError::InvalidPluginOutput("output pointer".to_string()))?;
+    let out_len = usize::try_from(packed & 0xffff_ffff)
+        .map_err(|_| PluginError::InvalidPluginOutput("output length".to_string()))?;
+    if out_len > MAX_JSON_OUTPUT_BYTES {
+        return Err(PluginError::OutputTooLarge);
+    }
+    let data = memory.data(&store);
+    let end = out_offset
+        .checked_add(out_len)
+        .filter(|end| *end <= data.len())
+        .ok_or_else(|| PluginError::InvalidPluginOutput("output out of bounds".to_string()))?;
+    Ok(data[out_offset..end].to_vec())
+}
+
+/// Instantiates and executes a v1 plugin's exported `entrypoint: () -> i32` inside a
+/// fuel-, memory-, table-, epoch-, and capability-bounded Wasmtime store.
 pub(crate) fn execute_module_entrypoint(
     wasm_bytes: &[u8],
     entrypoint: &str,
@@ -138,7 +302,7 @@ pub(crate) fn execute_module_entrypoint(
     store
         .set_fuel(limits.fuel)
         .map_err(|err| PluginError::ExecutionFailed(err.to_string()))?;
-    store.set_epoch_deadline(1);
+    store.set_epoch_deadline(EPOCH_DEADLINE_TICKS);
 
     let mut linker: Linker<StoreState> = Linker::new(&engine);
     if granted.contains(&Capability::Clock) {
@@ -178,23 +342,26 @@ pub(crate) fn execute_module_entrypoint(
             ))
         })?;
 
-    func.call(&mut store, ()).map_err(|err| {
-        if let Some(trap) = err.downcast_ref::<Trap>() {
-            match trap {
-                Trap::OutOfFuel => return PluginError::FuelExhausted,
-                Trap::Interrupt => return PluginError::TimeoutExceeded,
-                _ => {}
-            }
+    func.call(&mut store, ()).map_err(map_call_error)
+}
+
+/// Maps a Wasmtime error to the plugin error kinds the kernel reports.
+fn map_call_error(err: wasmtime::Error) -> PluginError {
+    if let Some(trap) = err.downcast_ref::<Trap>() {
+        match trap {
+            Trap::OutOfFuel => return PluginError::FuelExhausted,
+            Trap::Interrupt => return PluginError::TimeoutExceeded,
+            _ => {}
         }
-        let msg = err.to_string();
-        if msg.contains("fuel") {
-            PluginError::FuelExhausted
-        } else if msg.contains("memory") {
-            PluginError::MemoryLimitExceeded(msg)
-        } else {
-            PluginError::ExecutionFailed(msg)
-        }
-    })
+    }
+    let msg = err.to_string();
+    if msg.contains("fuel") {
+        PluginError::FuelExhausted
+    } else if msg.contains("memory") {
+        PluginError::MemoryLimitExceeded(msg)
+    } else {
+        PluginError::ExecutionFailed(msg)
+    }
 }
 
 fn required_capability_for_import(module: &str, name: &str) -> Option<Capability> {
