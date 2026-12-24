@@ -1130,3 +1130,313 @@ async fn insufficient_stock_rolls_back_all() {
         (10, 0, 10)
     );
 }
+
+#[tokio::test]
+async fn chooses_warehouse_with_stock() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, ALL_PERMS).await;
+
+    let vendor_a = create_vendor(&store, &cookie, "Fake Wh Choice Vendor A").await;
+    let vendor_b = create_vendor(&store, &cookie, "Fake Wh Choice Vendor B").await;
+
+    let (product_id, _) = create_product(
+        &store,
+        &cookie,
+        vendor_a,
+        "SKU-WH-CHOICE",
+        "USD",
+        1000,
+        json!([]),
+    )
+    .await;
+
+    // Create two warehouses for vendor A; code order puts WH-A first so greatest-available must pick WH-B.
+    let wh_a = create_warehouse(&store, &cookie, vendor_a, "WH-A-CHOICE").await;
+    let wh_b = create_warehouse(&store, &cookie, vendor_a, "WH-B-CHOICE").await;
+    let wh_other = create_warehouse(&store, &cookie, vendor_b, "WH-OTHER-VENDOR").await;
+
+    set_stock(&store, &cookie, wh_a, product_id, 3).await;
+    set_stock(&store, &cookie, wh_b, product_id, 8).await;
+    set_stock(&store, &cookie, wh_other, product_id, 50).await;
+
+    // Greatest available stock (WH-B with 8, ignoring other vendor's 50) wins.
+    let first = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "whchoice@example.test",
+                "idempotency_key": "wh-choice-greatest",
+                "lines": [{"product_id": product_id, "quantity": 2}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(first.status, 201);
+    let body: Value = serde_json::from_slice(&first.body).expect("json");
+    assert_shopper_order_keys(&body);
+    assert_eq!(
+        stock_levels(&store, &cookie, wh_b, product_id).await,
+        (8, 2, 6)
+    );
+    assert_eq!(
+        stock_levels(&store, &cookie, wh_a, product_id).await,
+        (3, 0, 3)
+    );
+    assert_eq!(
+        stock_levels(&store, &cookie, wh_other, product_id).await,
+        (50, 0, 50)
+    );
+
+    // Equal available stock tie: both vendor A warehouses at available 5 -> lowest warehouse_id wins.
+    set_stock(&store, &cookie, wh_a, product_id, 5).await;
+    set_stock(&store, &cookie, wh_b, product_id, 7).await; // on_hand 7 - reserved 2 = available 5
+    let lower_wh = wh_a.min(wh_b);
+    let higher_wh = wh_a.max(wh_b);
+    let lower_before = stock_levels(&store, &cookie, lower_wh, product_id).await.1;
+    let higher_before = stock_levels(&store, &cookie, higher_wh, product_id).await.1;
+
+    let tie = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "whchoice@example.test",
+                "idempotency_key": "wh-choice-tie",
+                "lines": [{"product_id": product_id, "quantity": 2}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(tie.status, 201);
+    assert_eq!(
+        stock_levels(&store, &cookie, lower_wh, product_id).await.1,
+        lower_before + 2
+    );
+    assert_eq!(
+        stock_levels(&store, &cookie, higher_wh, product_id).await.1,
+        higher_before
+    );
+    assert_eq!(
+        stock_levels(&store, &cookie, wh_other, product_id).await.1,
+        0
+    );
+
+    // Body naming warehouse_id is still rejected with 422 and reserves nothing.
+    let lower_after = stock_levels(&store, &cookie, lower_wh, product_id).await.1;
+    let higher_after = stock_levels(&store, &cookie, higher_wh, product_id).await.1;
+    let rejected = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "whchoice@example.test",
+                "idempotency_key": "wh-choice-reject-body",
+                "warehouse_id": wh_a,
+                "lines": [{"product_id": product_id, "quantity": 1}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(rejected.status, 422);
+    assert_eq!(
+        stock_levels(&store, &cookie, lower_wh, product_id).await.1,
+        lower_after
+    );
+    assert_eq!(
+        stock_levels(&store, &cookie, higher_wh, product_id).await.1,
+        higher_after
+    );
+}
+
+#[tokio::test]
+async fn falls_through_when_best_warehouse_loses() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, ALL_PERMS).await;
+
+    let vendor_id = create_vendor(&store, &cookie, "Fake Fallthrough Vendor").await;
+    let (prod_1, _) = create_product(
+        &store,
+        &cookie,
+        vendor_id,
+        "SKU-FT-1",
+        "USD",
+        1000,
+        json!([]),
+    )
+    .await;
+    let (prod_2, _) = create_product(
+        &store,
+        &cookie,
+        vendor_id,
+        "SKU-FT-2",
+        "USD",
+        2000,
+        json!([]),
+    )
+    .await;
+
+    let wh_a = create_warehouse(&store, &cookie, vendor_id, "WH-FT-A").await;
+    let wh_b = create_warehouse(&store, &cookie, vendor_id, "WH-FT-B").await;
+    set_stock(&store, &cookie, wh_a, prod_1, 4).await;
+    set_stock(&store, &cookie, wh_b, prod_1, 8).await;
+
+    // Reserve down the preferred warehouse (WH-B) via staff inventory reserve route so only WH-A covers qty 3.
+    let staff_res = oneshot(
+        &store,
+        "POST",
+        "/v1/reservations",
+        Some(&cookie),
+        Some(
+            &json!({
+                "warehouse_id": wh_b,
+                "product_id": prod_1,
+                "quantity": 6,
+                "idempotency_key": "staff-drain-wh-b",
+                "ttl_seconds": 3600
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(staff_res.status, 201, "staff reservation succeeds");
+
+    let checkout_ok = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "fallthrough@example.test",
+                "idempotency_key": "ft-fallback-ok",
+                "lines": [{"product_id": prod_1, "quantity": 3}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(checkout_ok.status, 201);
+    assert_eq!(stock_levels(&store, &cookie, wh_a, prod_1).await, (4, 3, 1));
+    assert_eq!(stock_levels(&store, &cookie, wh_b, prod_1).await, (8, 6, 2));
+
+    // When neither warehouse covers qty 3 (WH-A has 1, WH-B has 2 -> never split), return 409.
+    let orders_before = count_rows(&store, "orders").await;
+    let no_split = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "fallthrough@example.test",
+                "idempotency_key": "ft-no-split",
+                "lines": [{"product_id": prod_1, "quantity": 3}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(no_split.status, 409);
+    let err_text = String::from_utf8_lossy(&no_split.body);
+    assert!(!err_text.contains(&wh_a.to_string()));
+    assert!(!err_text.contains(&wh_b.to_string()));
+    assert_eq!(stock_levels(&store, &cookie, wh_a, prod_1).await, (4, 3, 1));
+    assert_eq!(stock_levels(&store, &cookie, wh_b, prod_1).await, (8, 6, 2));
+    assert_eq!(count_rows(&store, "orders").await, orders_before);
+
+    // Two-line cart may reserve line 1 in WH-A and line 2 in WH-B without splitting either line.
+    set_stock(&store, &cookie, wh_a, prod_1, 8).await; // available 5
+    set_stock(&store, &cookie, wh_b, prod_1, 6).await; // available 0
+    set_stock(&store, &cookie, wh_a, prod_2, 0).await; // available 0
+    set_stock(&store, &cookie, wh_b, prod_2, 5).await; // available 5
+    let split_lines = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "fallthrough@example.test",
+                "idempotency_key": "ft-two-warehouses",
+                "lines": [
+                    {"product_id": prod_1, "quantity": 2},
+                    {"product_id": prod_2, "quantity": 2}
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(split_lines.status, 201);
+    let split_body: Value = serde_json::from_slice(&split_lines.body).expect("json");
+    let split_order_id = Uuid::parse_str(split_body["id"].as_str().expect("id")).expect("uuid");
+    let line_whs = sqlx::query(
+        "SELECT product_id, warehouse_id FROM order_lines WHERE order_id = $1 ORDER BY id",
+    )
+    .bind(split_order_id)
+    .fetch_all(store.pool())
+    .await
+    .expect("read line warehouses");
+    assert_eq!(line_whs.len(), 2);
+    assert_eq!(line_whs[0].get::<Uuid, _>("warehouse_id"), wh_a);
+    assert_eq!(line_whs[1].get::<Uuid, _>("warehouse_id"), wh_b);
+
+    // Two lines of same product (qty 2 + qty 2 = 4) when only available 3 remains -> 409, reserved unchanged.
+    assert_eq!(stock_levels(&store, &cookie, wh_a, prod_1).await, (8, 5, 3));
+    let oversell = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "fallthrough@example.test",
+                "idempotency_key": "ft-same-prod-short",
+                "lines": [
+                    {"product_id": prod_1, "quantity": 2},
+                    {"product_id": prod_1, "quantity": 2}
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(oversell.status, 409);
+    assert_eq!(stock_levels(&store, &cookie, wh_a, prod_1).await, (8, 5, 3));
+
+    // Same two lines (qty 2 + qty 2 = 4) with available 5 -> both succeed, reserved increases by 4.
+    set_stock(&store, &cookie, wh_a, prod_1, 10).await; // on_hand 10 - reserved 5 = available 5
+    let same_prod_ok = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "fallthrough@example.test",
+                "idempotency_key": "ft-same-prod-ok",
+                "lines": [
+                    {"product_id": prod_1, "quantity": 2},
+                    {"product_id": prod_1, "quantity": 2}
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(same_prod_ok.status, 201);
+    assert_eq!(
+        stock_levels(&store, &cookie, wh_a, prod_1).await,
+        (10, 9, 1)
+    );
+}

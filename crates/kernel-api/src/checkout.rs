@@ -155,6 +155,62 @@ fn storage_failure(context: &'static str, err: &PersistError) -> Response {
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
+enum ReserveLineError {
+    InsufficientStock,
+    Storage(Response),
+}
+
+async fn reserve_best<T: CatalogInventoryPort>(
+    tx: &mut T,
+    vendor_warehouses: &[Uuid],
+    product_id: Uuid,
+    quantity: i64,
+    line_id: Uuid,
+    expires_at: OffsetDateTime,
+) -> Result<(Uuid, Uuid), ReserveLineError> {
+    let mut candidates: Vec<(Uuid, i64)> = Vec::new();
+    for &wh_id in vendor_warehouses {
+        let level = tx
+            .get_inventory_level(wh_id, product_id)
+            .await
+            .map_err(|err| {
+                ReserveLineError::Storage(storage_failure("get_inventory_level", &err))
+            })?;
+        let available = level
+            .map(|row| row.on_hand.saturating_sub(row.reserved))
+            .unwrap_or(0);
+        if available >= quantity {
+            candidates.push((wh_id, available));
+        }
+    }
+
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    for (wh_id, _) in candidates {
+        let reservation = StockReservationRow {
+            id: Uuid::now_v7(),
+            warehouse_id: wh_id,
+            product_id,
+            quantity,
+            idempotency_key: format!("guest-checkout:{line_id}"),
+            status: "active".to_owned(),
+            expires_at,
+        };
+        match tx.reserve_stock(&reservation).await {
+            Ok(ReserveOutcome::Reserved(reserved)) => return Ok((wh_id, reserved.id)),
+            Ok(ReserveOutcome::InsufficientStock) => continue,
+            Err(err) => {
+                return Err(ReserveLineError::Storage(storage_failure(
+                    "reserve_stock",
+                    &err,
+                )));
+            }
+        }
+    }
+
+    Err(ReserveLineError::InsufficientStock)
+}
+
 async fn resolve_cart<T: CatalogInventoryPort>(
     tx: &mut T,
     req_lines: &[CheckoutLine],
@@ -281,47 +337,26 @@ pub(crate) async fn place_guest_checkout_route(
 
     for idx in reserve_order {
         let line = &cart.lines[idx];
-        let mut chosen: Option<(Uuid, Uuid)> = None;
-        for &wh_id in &vendor_warehouses {
-            let level = match tx.get_inventory_level(wh_id, line.product_id).await {
-                Ok(row) => row,
-                Err(err) => {
-                    let _ = tx.rollback().await;
-                    return storage_failure("get_inventory_level", &err);
-                }
-            };
-            let available = level
-                .map(|row| row.on_hand.saturating_sub(row.reserved))
-                .unwrap_or(0);
-            if available < line.quantity {
-                continue;
+        match reserve_best(
+            &mut tx,
+            &vendor_warehouses,
+            line.product_id,
+            line.quantity,
+            line.line_id,
+            expires_at,
+        )
+        .await
+        {
+            Ok(picked) => reserved_for_line[idx] = Some(picked),
+            Err(ReserveLineError::InsufficientStock) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::CONFLICT, "insufficient available stock");
             }
-            let reservation = StockReservationRow {
-                id: Uuid::now_v7(),
-                warehouse_id: wh_id,
-                product_id: line.product_id,
-                quantity: line.quantity,
-                idempotency_key: format!("guest-checkout:{}", line.line_id),
-                status: "active".to_owned(),
-                expires_at,
-            };
-            match tx.reserve_stock(&reservation).await {
-                Ok(ReserveOutcome::Reserved(reserved)) => {
-                    chosen = Some((wh_id, reserved.id));
-                    break;
-                }
-                Ok(ReserveOutcome::InsufficientStock) => continue,
-                Err(err) => {
-                    let _ = tx.rollback().await;
-                    return storage_failure("reserve_stock", &err);
-                }
+            Err(ReserveLineError::Storage(resp)) => {
+                let _ = tx.rollback().await;
+                return resp;
             }
         }
-        let Some(picked) = chosen else {
-            let _ = tx.rollback().await;
-            return error_response(StatusCode::CONFLICT, "insufficient available stock");
-        };
-        reserved_for_line[idx] = Some(picked);
     }
 
     let subtotal_minor = cart.lines.iter().fold(0_i64, |acc, line| {
