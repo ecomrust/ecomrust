@@ -11,13 +11,20 @@ use storage_contract::{
     PersistError, ReserveOutcome, StockReservationRow, StoragePort, StorageTx,
 };
 use time::{Duration, OffsetDateTime};
-use uuid::Uuid;
+use uuid::{ContextV7, Timestamp, Uuid};
 
 use crate::catalog::ORDER_RESERVATION_TTL_SECONDS;
 use crate::health::AppState;
 use crate::orders::{
     DEFAULT_TAX_BPS, compute_manual_tax_lines, error_response, validate_non_empty,
 };
+
+/// Maximum normalized guest email length accepted by checkout and confirmation reads.
+pub(crate) const MAX_EMAIL_LEN: usize = 254;
+/// Maximum trimmed idempotency key length accepted by guest checkout.
+pub(crate) const MAX_IDEMPOTENCY_KEY_LEN: usize = 200;
+/// Maximum number of lines accepted in a single guest checkout cart.
+pub(crate) const MAX_CHECKOUT_LINES: usize = 100;
 
 /// Public guest checkout request body.
 ///
@@ -94,10 +101,28 @@ impl ShopperOrderView {
     }
 }
 
-/// Trims and ASCII-lowercases a guest email, rejecting empty or missing local/domain parts.
+struct ResolvedLine {
+    line_id: Uuid,
+    product_id: Uuid,
+    variant_id: Option<Uuid>,
+    quantity: i64,
+    unit_price_minor: i64,
+    line_subtotal_minor: i64,
+}
+
+struct ResolvedCart {
+    vendor_id: Uuid,
+    currency: String,
+    lines: Vec<ResolvedLine>,
+}
+
+/// Trims and ASCII-lowercases a guest email, enforcing length and printable ASCII graphic bytes.
 pub(crate) fn normalize_email(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_EMAIL_LEN
+        || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+    {
         return None;
     }
     let lowered = trimmed.to_ascii_lowercase();
@@ -108,9 +133,94 @@ pub(crate) fn normalize_email(raw: &str) -> Option<String> {
     Some(lowered)
 }
 
+fn validate_idempotency_key(raw: &str) -> Result<String, Response> {
+    if raw.chars().any(char::is_control) {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid idempotency_key",
+        ));
+    }
+    let trimmed = validate_non_empty(raw, "idempotency_key")?;
+    if trimmed.len() > MAX_IDEMPOTENCY_KEY_LEN {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "idempotency_key exceeds maximum length",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn storage_failure(context: &'static str, err: &PersistError) -> Response {
     tracing::error!(error = %err, context, "guest checkout storage error");
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+async fn resolve_cart<T: CatalogInventoryPort>(
+    tx: &mut T,
+    req_lines: &[CheckoutLine],
+) -> Result<ResolvedCart, Response> {
+    let mut resolved = Vec::with_capacity(req_lines.len());
+    let mut vendors = Vec::with_capacity(req_lines.len());
+    let mut currencies = Vec::with_capacity(req_lines.len());
+    let v7_ctx = ContextV7::new();
+
+    for req_line in req_lines {
+        let product = match tx.find_product(req_line.product_id).await {
+            Ok(Some(p)) if p.active => p,
+            Ok(_) => return Err(StatusCode::NOT_FOUND.into_response()),
+            Err(err) => return Err(storage_failure("find_product", &err)),
+        };
+
+        let unit_price_minor = if let Some(variant_id) = req_line.variant_id {
+            let variants = match tx.list_product_variants(product.id).await {
+                Ok(rows) => rows,
+                Err(err) => return Err(storage_failure("list_product_variants", &err)),
+            };
+            let Some(variant) = variants
+                .into_iter()
+                .find(|v| v.id == variant_id && v.active)
+            else {
+                return Err(StatusCode::NOT_FOUND.into_response());
+            };
+            variant.price_minor.unwrap_or(product.price_minor)
+        } else {
+            product.price_minor
+        };
+
+        let line_subtotal_minor = unit_price_minor.saturating_mul(req_line.quantity);
+        vendors.push(product.vendor_id);
+        currencies.push(product.currency);
+        resolved.push(ResolvedLine {
+            line_id: Uuid::new_v7(Timestamp::now(&v7_ctx)),
+            product_id: product.id,
+            variant_id: req_line.variant_id,
+            quantity: req_line.quantity,
+            unit_price_minor,
+            line_subtotal_minor,
+        });
+    }
+
+    let first_vendor = vendors[0];
+    if vendors.iter().any(|&v| v != first_vendor) {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "cart lines must belong to one vendor",
+        ));
+    }
+
+    let first_currency = &currencies[0];
+    if currencies.iter().any(|c| c != first_currency) {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "cart lines must share one currency",
+        ));
+    }
+
+    Ok(ResolvedCart {
+        vendor_id: first_vendor,
+        currency: currencies.swap_remove(0),
+        lines: resolved,
+    })
 }
 
 /// `POST /v1/store/checkout` — unauthenticated guest checkout placing one pending order.
@@ -121,20 +231,20 @@ pub(crate) async fn place_guest_checkout_route(
     let Some(email) = normalize_email(&req.email) else {
         return error_response(StatusCode::BAD_REQUEST, "invalid email");
     };
-    let idem_key = match validate_non_empty(&req.idempotency_key, "idempotency_key") {
-        Ok(k) => k.to_owned(),
+    let idem_key = match validate_idempotency_key(&req.idempotency_key) {
+        Ok(k) => k,
         Err(resp) => return resp,
     };
     if req.lines.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "lines must not be empty");
     }
+    if req.lines.len() > MAX_CHECKOUT_LINES {
+        return error_response(StatusCode::BAD_REQUEST, "too many cart lines");
+    }
     for line in &req.lines {
         if line.quantity <= 0 {
             return error_response(StatusCode::BAD_REQUEST, "quantity must be > 0");
         }
-    }
-    if req.lines.len() != 1 {
-        return error_response(StatusCode::BAD_REQUEST, "cart must contain one line");
     }
 
     let mut tx = match state.store().begin().await {
@@ -142,37 +252,12 @@ pub(crate) async fn place_guest_checkout_route(
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
 
-    let req_line = &req.lines[0];
-    let product = match tx.find_product(req_line.product_id).await {
-        Ok(Some(p)) if p.active => p,
-        Ok(_) => {
+    let cart = match resolve_cart(&mut tx, &req.lines).await {
+        Ok(cart) => cart,
+        Err(resp) => {
             let _ = tx.rollback().await;
-            return StatusCode::NOT_FOUND.into_response();
+            return resp;
         }
-        Err(err) => {
-            let _ = tx.rollback().await;
-            return storage_failure("find_product", &err);
-        }
-    };
-
-    let unit_price_minor = if let Some(variant_id) = req_line.variant_id {
-        let variants = match tx.list_product_variants(product.id).await {
-            Ok(rows) => rows,
-            Err(err) => {
-                let _ = tx.rollback().await;
-                return storage_failure("list_product_variants", &err);
-            }
-        };
-        let Some(variant) = variants
-            .into_iter()
-            .find(|v| v.id == variant_id && v.active)
-        else {
-            let _ = tx.rollback().await;
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        variant.price_minor.unwrap_or(product.price_minor)
-    } else {
-        product.price_minor
     };
 
     let warehouses = match tx.list_warehouses().await {
@@ -182,73 +267,98 @@ pub(crate) async fn place_guest_checkout_route(
             return storage_failure("list_warehouses", &err);
         }
     };
-
-    let line_id = Uuid::now_v7();
-    let expires_at = OffsetDateTime::now_utc() + Duration::seconds(ORDER_RESERVATION_TTL_SECONDS);
-    let mut chosen: Option<(Uuid, Uuid)> = None;
-    for wh in warehouses
+    let vendor_warehouses: Vec<Uuid> = warehouses
         .into_iter()
-        .filter(|w| w.vendor_id == product.vendor_id)
-    {
-        let level = match tx.get_inventory_level(wh.id, product.id).await {
-            Ok(row) => row,
-            Err(err) => {
-                let _ = tx.rollback().await;
-                return storage_failure("get_inventory_level", &err);
+        .filter(|w| w.vendor_id == cart.vendor_id)
+        .map(|w| w.id)
+        .collect();
+
+    let mut reserve_order: Vec<usize> = (0..cart.lines.len()).collect();
+    reserve_order.sort_by_key(|&idx| (cart.lines[idx].product_id, idx));
+
+    let expires_at = OffsetDateTime::now_utc() + Duration::seconds(ORDER_RESERVATION_TTL_SECONDS);
+    let mut reserved_for_line: Vec<Option<(Uuid, Uuid)>> = vec![None; cart.lines.len()];
+
+    for idx in reserve_order {
+        let line = &cart.lines[idx];
+        let mut chosen: Option<(Uuid, Uuid)> = None;
+        for &wh_id in &vendor_warehouses {
+            let level = match tx.get_inventory_level(wh_id, line.product_id).await {
+                Ok(row) => row,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return storage_failure("get_inventory_level", &err);
+                }
+            };
+            let available = level
+                .map(|row| row.on_hand.saturating_sub(row.reserved))
+                .unwrap_or(0);
+            if available < line.quantity {
+                continue;
             }
-        };
-        let available = level
-            .map(|row| row.on_hand.saturating_sub(row.reserved))
-            .unwrap_or(0);
-        if available < req_line.quantity {
-            continue;
+            let reservation = StockReservationRow {
+                id: Uuid::now_v7(),
+                warehouse_id: wh_id,
+                product_id: line.product_id,
+                quantity: line.quantity,
+                idempotency_key: format!("guest-checkout:{}", line.line_id),
+                status: "active".to_owned(),
+                expires_at,
+            };
+            match tx.reserve_stock(&reservation).await {
+                Ok(ReserveOutcome::Reserved(reserved)) => {
+                    chosen = Some((wh_id, reserved.id));
+                    break;
+                }
+                Ok(ReserveOutcome::InsufficientStock) => continue,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return storage_failure("reserve_stock", &err);
+                }
+            }
         }
-        let reservation = StockReservationRow {
-            id: Uuid::now_v7(),
-            warehouse_id: wh.id,
-            product_id: product.id,
-            quantity: req_line.quantity,
-            idempotency_key: format!("guest-checkout:{line_id}"),
-            status: "active".to_owned(),
-            expires_at,
+        let Some(picked) = chosen else {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::CONFLICT, "insufficient available stock");
         };
-        match tx.reserve_stock(&reservation).await {
-            Ok(ReserveOutcome::Reserved(reserved)) => {
-                chosen = Some((wh.id, reserved.id));
-                break;
-            }
-            Ok(ReserveOutcome::InsufficientStock) => continue,
-            Err(err) => {
-                let _ = tx.rollback().await;
-                return storage_failure("reserve_stock", &err);
-            }
-        }
+        reserved_for_line[idx] = Some(picked);
     }
 
-    let Some((warehouse_id, reservation_id)) = chosen else {
-        let _ = tx.rollback().await;
-        return error_response(StatusCode::CONFLICT, "insufficient available stock");
-    };
-
-    let line_subtotal_minor = unit_price_minor.saturating_mul(req_line.quantity);
-    let subtotal_minor = line_subtotal_minor;
+    let subtotal_minor = cart.lines.iter().fold(0_i64, |acc, line| {
+        acc.saturating_add(line.line_subtotal_minor)
+    });
     let (tax_minor, tax_lines) = compute_manual_tax_lines(subtotal_minor, DEFAULT_TAX_BPS);
     let total_minor = subtotal_minor.saturating_add(tax_minor);
     let stored_tax_bps = i32::try_from(DEFAULT_TAX_BPS).unwrap_or(1000);
 
+    let (legacy_wh, legacy_prod, legacy_qty, legacy_res) = if cart.lines.len() == 1 {
+        let Some((wh_id, res_id)) = reserved_for_line[0] else {
+            let _ = tx.rollback().await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        (
+            Some(wh_id),
+            Some(cart.lines[0].product_id),
+            Some(cart.lines[0].quantity),
+            Some(res_id),
+        )
+    } else {
+        (None, None, None, None)
+    };
+
     let order_id = Uuid::now_v7();
     let order_row = OrderRow {
         id: order_id,
-        vendor_id: product.vendor_id,
-        warehouse_id: Some(warehouse_id),
-        product_id: Some(product.id),
-        quantity: Some(req_line.quantity),
-        currency: product.currency,
+        vendor_id: cart.vendor_id,
+        warehouse_id: legacy_wh,
+        product_id: legacy_prod,
+        quantity: legacy_qty,
+        currency: cart.currency,
         subtotal_minor,
         tax_minor,
         tax_lines,
         total_minor,
-        reservation_id: Some(reservation_id),
+        reservation_id: legacy_res,
         state: "pending".to_owned(),
         tax_bps: stored_tax_bps,
         place_idempotency_key: None,
@@ -282,23 +392,29 @@ pub(crate) async fn place_guest_checkout_route(
         }
     };
 
-    let order_line = OrderLineRow {
-        id: line_id,
-        order_id: created.id,
-        product_id: product.id,
-        variant_id: req_line.variant_id,
-        warehouse_id,
-        quantity: req_line.quantity,
-        unit_price_minor,
-        line_subtotal_minor,
-        reservation_id: Some(reservation_id),
-        fulfillment_state: "open".to_owned(),
-        fulfillment_ref: None,
-        fulfilled_at: None,
-    };
-    if let Err(err) = tx.insert_order_line(&order_line).await {
-        let _ = tx.rollback().await;
-        return storage_failure("insert_order_line", &err);
+    for (idx, line) in cart.lines.iter().enumerate() {
+        let Some((warehouse_id, reservation_id)) = reserved_for_line[idx] else {
+            let _ = tx.rollback().await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let order_line = OrderLineRow {
+            id: line.line_id,
+            order_id: created.id,
+            product_id: line.product_id,
+            variant_id: line.variant_id,
+            warehouse_id,
+            quantity: line.quantity,
+            unit_price_minor: line.unit_price_minor,
+            line_subtotal_minor: line.line_subtotal_minor,
+            reservation_id: Some(reservation_id),
+            fulfillment_state: "open".to_owned(),
+            fulfillment_ref: None,
+            fulfilled_at: None,
+        };
+        if let Err(err) = tx.insert_order_line(&order_line).await {
+            let _ = tx.rollback().await;
+            return storage_failure("insert_order_line", &err);
+        }
     }
 
     let event = OutboxEventRow {
@@ -310,7 +426,7 @@ pub(crate) async fn place_guest_checkout_route(
             "total_minor": created.total_minor,
             "tax_minor": created.tax_minor,
             "currency": created.currency,
-            "line_count": 1,
+            "line_count": cart.lines.len(),
         }),
         published: false,
     };

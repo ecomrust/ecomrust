@@ -347,3 +347,786 @@ async fn places_guest_order_without_session() {
     .await;
     assert_eq!(staff_anon.status, 401);
 }
+
+async fn count_rows(store: &storage_postgres::PgStore, table: &str) -> i64 {
+    let sql = format!("SELECT COUNT(*) AS n FROM {table}");
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .fetch_one(store.pool())
+        .await
+        .expect("count rows")
+        .get::<i64, _>("n")
+}
+
+#[tokio::test]
+async fn rejects_invalid_bodies() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, ALL_PERMS).await;
+
+    let vendor_id = create_vendor(&store, &cookie, "Fake Invalid Body Vendor").await;
+    let (product_id, _) = create_product(
+        &store,
+        &cookie,
+        vendor_id,
+        "SKU-INVALID-001",
+        "USD",
+        1000,
+        json!([]),
+    )
+    .await;
+    let warehouse_id = create_warehouse(&store, &cookie, vendor_id, "WH-INV-1").await;
+    set_stock(&store, &cookie, warehouse_id, product_id, 50).await;
+
+    let over_email = format!("{}@example.test", "a".repeat(242));
+    assert_eq!(over_email.len(), 255);
+    let non_ascii_email = "shöpper@example.test";
+    let over_key = "k".repeat(201);
+    let ctrl_key = "bad\nkey";
+    let lines_101: Vec<Value> = (0..101)
+        .map(|_| json!({"product_id": product_id, "quantity": 1}))
+        .collect();
+
+    let cases_400: Vec<(&str, Value, Option<&str>)> = vec![
+        (
+            "empty email",
+            json!({"email": "", "idempotency_key": "k1", "lines": [{"product_id": product_id, "quantity": 1}]}),
+            None,
+        ),
+        (
+            "spaces email",
+            json!({"email": "   ", "idempotency_key": "k2", "lines": [{"product_id": product_id, "quantity": 1}]}),
+            None,
+        ),
+        (
+            "no at sign",
+            json!({"email": "no-at-sign", "idempotency_key": "k3", "lines": [{"product_id": product_id, "quantity": 1}]}),
+            Some("no-at-sign"),
+        ),
+        (
+            "missing local",
+            json!({"email": "@example.test", "idempotency_key": "k4", "lines": [{"product_id": product_id, "quantity": 1}]}),
+            Some("@example.test"),
+        ),
+        (
+            "missing domain",
+            json!({"email": "shopper@", "idempotency_key": "k5", "lines": [{"product_id": product_id, "quantity": 1}]}),
+            Some("shopper@"),
+        ),
+        (
+            "email 255 chars",
+            json!({"email": over_email, "idempotency_key": "k6", "lines": [{"product_id": product_id, "quantity": 1}]}),
+            Some(&over_email),
+        ),
+        (
+            "non-ascii email",
+            json!({"email": non_ascii_email, "idempotency_key": "k7", "lines": [{"product_id": product_id, "quantity": 1}]}),
+            Some(non_ascii_email),
+        ),
+        (
+            "empty key",
+            json!({"email": "ok@example.test", "idempotency_key": "", "lines": [{"product_id": product_id, "quantity": 1}]}),
+            None,
+        ),
+        (
+            "spaces key",
+            json!({"email": "ok@example.test", "idempotency_key": "   ", "lines": [{"product_id": product_id, "quantity": 1}]}),
+            None,
+        ),
+        (
+            "key 201 chars",
+            json!({"email": "ok@example.test", "idempotency_key": over_key, "lines": [{"product_id": product_id, "quantity": 1}]}),
+            Some(&over_key),
+        ),
+        (
+            "control char key",
+            json!({"email": "ok@example.test", "idempotency_key": ctrl_key, "lines": [{"product_id": product_id, "quantity": 1}]}),
+            Some(ctrl_key),
+        ),
+        (
+            "empty lines",
+            json!({"email": "ok@example.test", "idempotency_key": "k12", "lines": []}),
+            None,
+        ),
+        (
+            "quantity zero",
+            json!({"email": "ok@example.test", "idempotency_key": "k13", "lines": [{"product_id": product_id, "quantity": 0}]}),
+            None,
+        ),
+        (
+            "quantity negative",
+            json!({"email": "ok@example.test", "idempotency_key": "k14", "lines": [{"product_id": product_id, "quantity": -1}]}),
+            None,
+        ),
+        (
+            "101 lines",
+            json!({"email": "ok@example.test", "idempotency_key": "k15", "lines": lines_101}),
+            None,
+        ),
+    ];
+
+    for (label, payload, secret_echo) in cases_400 {
+        let resp = oneshot(
+            &store,
+            "POST",
+            "/v1/store/checkout",
+            None,
+            Some(&payload.to_string()),
+        )
+        .await;
+        assert_eq!(resp.status, 400, "400 case: {label}");
+        let body_text = String::from_utf8_lossy(&resp.body);
+        if let Some(needle) = secret_echo {
+            assert!(
+                !body_text.contains(needle),
+                "400 body for {label} must not echo submitted value"
+            );
+        }
+    }
+
+    let cases_422: Vec<(&str, Value)> = vec![
+        (
+            "top-level warehouse_id",
+            json!({"email": "ok@example.test", "idempotency_key": "u1", "warehouse_id": warehouse_id, "lines": [{"product_id": product_id, "quantity": 1}]}),
+        ),
+        (
+            "top-level vendor_id",
+            json!({"email": "ok@example.test", "idempotency_key": "u2", "vendor_id": vendor_id, "lines": [{"product_id": product_id, "quantity": 1}]}),
+        ),
+        (
+            "top-level tax_bps",
+            json!({"email": "ok@example.test", "idempotency_key": "u3", "tax_bps": 500, "lines": [{"product_id": product_id, "quantity": 1}]}),
+        ),
+        (
+            "top-level promotion_code",
+            json!({"email": "ok@example.test", "idempotency_key": "u4", "promotion_code": "SAVE10", "lines": [{"product_id": product_id, "quantity": 1}]}),
+        ),
+        (
+            "top-level shipping_method",
+            json!({"email": "ok@example.test", "idempotency_key": "u5", "shipping_method": "STD", "lines": [{"product_id": product_id, "quantity": 1}]}),
+        ),
+        (
+            "line-level warehouse_id",
+            json!({"email": "ok@example.test", "idempotency_key": "u6", "lines": [{"product_id": product_id, "quantity": 1, "warehouse_id": warehouse_id}]}),
+        ),
+        (
+            "missing email",
+            json!({"idempotency_key": "u7", "lines": [{"product_id": product_id, "quantity": 1}]}),
+        ),
+        (
+            "missing idempotency_key",
+            json!({"email": "ok@example.test", "lines": [{"product_id": product_id, "quantity": 1}]}),
+        ),
+        (
+            "missing lines",
+            json!({"email": "ok@example.test", "idempotency_key": "u9"}),
+        ),
+        (
+            "null lines",
+            json!({"email": "ok@example.test", "idempotency_key": "u10", "lines": null}),
+        ),
+    ];
+
+    for (label, payload) in cases_422 {
+        let resp = oneshot(
+            &store,
+            "POST",
+            "/v1/store/checkout",
+            None,
+            Some(&payload.to_string()),
+        )
+        .await;
+        assert_eq!(resp.status, 422, "422 case: {label}");
+    }
+
+    assert_eq!(count_rows(&store, "orders").await, 0);
+    assert_eq!(
+        stock_levels(&store, &cookie, warehouse_id, product_id)
+            .await
+            .1,
+        0
+    );
+
+    // Exact boundary cases: 254-char email and 200-char idempotency key succeed with 201.
+    let exact_email = format!("{}@example.test", "b".repeat(241));
+    assert_eq!(exact_email.len(), 254);
+    let exact_key = "k".repeat(200);
+    let ok = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": exact_email,
+                "idempotency_key": exact_key,
+                "lines": [{"product_id": product_id, "quantity": 1}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(ok.status, 201, "exact boundary email and key succeed");
+    assert_eq!(count_rows(&store, "orders").await, 1);
+    assert_eq!(
+        stock_levels(&store, &cookie, warehouse_id, product_id)
+            .await
+            .1,
+        1
+    );
+}
+
+#[tokio::test]
+async fn hidden_rows_return_empty_404() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, ALL_PERMS).await;
+
+    let vendor_a = create_vendor(&store, &cookie, "Fake Hidden Vendor A").await;
+    let vendor_b = create_vendor(&store, &cookie, "Fake Hidden Vendor B").await;
+
+    let (active_a, variants_a) = create_product(
+        &store,
+        &cookie,
+        vendor_a,
+        "SKU-HID-ACT-A",
+        "USD",
+        1000,
+        json!([
+            {"sku": "SKU-HID-ACT-A-M", "size": "M", "color": "Black", "price_minor": 1100},
+            {"sku": "SKU-HID-ACT-A-L", "size": "L", "color": "White", "price_minor": 1200}
+        ]),
+    )
+    .await;
+    let (inactive_a, _) = create_product(
+        &store,
+        &cookie,
+        vendor_a,
+        "SKU-HID-INACT-A",
+        "USD",
+        1000,
+        json!([]),
+    )
+    .await;
+    let (other_prod_b, variants_b) = create_product(
+        &store,
+        &cookie,
+        vendor_b,
+        "SKU-HID-OTHER-B",
+        "EUR",
+        1500,
+        json!([{"sku": "SKU-HID-OTHER-B-S", "size": "S", "color": "Red", "price_minor": 1600}]),
+    )
+    .await;
+    let (inactive_b, _) = create_product(
+        &store,
+        &cookie,
+        vendor_b,
+        "SKU-HID-INACT-B",
+        "EUR",
+        1500,
+        json!([]),
+    )
+    .await;
+
+    // Deactivate products and one variant directly in Postgres for test setup.
+    sqlx::query("UPDATE products SET active = false WHERE id IN ($1, $2)")
+        .bind(inactive_a)
+        .bind(inactive_b)
+        .execute(store.pool())
+        .await
+        .expect("hide products");
+    let inactive_variant_a = variants_a[1];
+    sqlx::query("UPDATE product_variants SET active = false WHERE id = $1")
+        .bind(inactive_variant_a)
+        .execute(store.pool())
+        .await
+        .expect("hide variant");
+
+    let wh_a = create_warehouse(&store, &cookie, vendor_a, "WH-HID-A").await;
+    let wh_b = create_warehouse(&store, &cookie, vendor_b, "WH-HID-B").await;
+    set_stock(&store, &cookie, wh_a, active_a, 10).await;
+    set_stock(&store, &cookie, wh_b, other_prod_b, 10).await;
+
+    let random_product = Uuid::now_v7();
+    let foreign_variant = variants_b[0];
+
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "random product",
+            json!([{"product_id": random_product, "quantity": 1}]),
+        ),
+        (
+            "inactive product",
+            json!([{"product_id": inactive_a, "quantity": 1}]),
+        ),
+        (
+            "inactive variant",
+            json!([{"product_id": active_a, "variant_id": inactive_variant_a, "quantity": 1}]),
+        ),
+        (
+            "variant of another product",
+            json!([{"product_id": active_a, "variant_id": foreign_variant, "quantity": 1}]),
+        ),
+        (
+            "hidden second line after valid",
+            json!([
+                {"product_id": active_a, "quantity": 1},
+                {"product_id": inactive_a, "quantity": 1}
+            ]),
+        ),
+        (
+            "hidden second line from other vendor and currency",
+            json!([
+                {"product_id": active_a, "quantity": 1},
+                {"product_id": inactive_b, "quantity": 1}
+            ]),
+        ),
+    ];
+
+    let mut bodies: Vec<Vec<u8>> = Vec::new();
+    for (idx, (label, lines)) in cases.into_iter().enumerate() {
+        let resp = oneshot(
+            &store,
+            "POST",
+            "/v1/store/checkout",
+            None,
+            Some(
+                &json!({
+                    "email": "shopper@example.test",
+                    "idempotency_key": format!("hidden-key-{idx}"),
+                    "lines": lines,
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status, 404, "hidden case {label} must return 404");
+        assert!(
+            resp.body.is_empty(),
+            "hidden case {label} must have empty body"
+        );
+        bodies.push(resp.body);
+    }
+    for body in &bodies[1..] {
+        assert_eq!(body, &bodies[0], "all hidden 404 bodies must be identical");
+    }
+
+    assert_eq!(count_rows(&store, "orders").await, 0);
+    assert_eq!(stock_levels(&store, &cookie, wh_a, active_a).await.1, 0);
+    assert_eq!(stock_levels(&store, &cookie, wh_b, other_prod_b).await.1, 0);
+}
+
+#[tokio::test]
+async fn rejects_mixed_vendor_and_currency() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, ALL_PERMS).await;
+
+    let vendor_a = create_vendor(&store, &cookie, "Fake Mix Vendor A").await;
+    let vendor_b = create_vendor(&store, &cookie, "Fake Mix Vendor B").await;
+
+    let (prod_a_usd, _) = create_product(
+        &store,
+        &cookie,
+        vendor_a,
+        "SKU-MIX-A-USD",
+        "USD",
+        1000,
+        json!([]),
+    )
+    .await;
+    let (prod_a_eur, _) = create_product(
+        &store,
+        &cookie,
+        vendor_a,
+        "SKU-MIX-A-EUR",
+        "EUR",
+        1000,
+        json!([]),
+    )
+    .await;
+    let (prod_b_usd, _) = create_product(
+        &store,
+        &cookie,
+        vendor_b,
+        "SKU-MIX-B-USD",
+        "USD",
+        1000,
+        json!([]),
+    )
+    .await;
+    let (prod_b_eur, _) = create_product(
+        &store,
+        &cookie,
+        vendor_b,
+        "SKU-MIX-B-EUR",
+        "EUR",
+        1000,
+        json!([]),
+    )
+    .await;
+
+    let wh_a = create_warehouse(&store, &cookie, vendor_a, "WH-MIX-A").await;
+    let wh_b = create_warehouse(&store, &cookie, vendor_b, "WH-MIX-B").await;
+    set_stock(&store, &cookie, wh_a, prod_a_usd, 10).await;
+    set_stock(&store, &cookie, wh_a, prod_a_eur, 10).await;
+    set_stock(&store, &cookie, wh_b, prod_b_usd, 10).await;
+    set_stock(&store, &cookie, wh_b, prod_b_eur, 10).await;
+
+    let cases = [
+        ("mixed vendor", prod_a_usd, prod_b_usd),
+        ("mixed currency", prod_a_usd, prod_a_eur),
+        ("mixed both", prod_a_usd, prod_b_eur),
+    ];
+
+    for (idx, (label, p1, p2)) in cases.into_iter().enumerate() {
+        let resp = oneshot(
+            &store,
+            "POST",
+            "/v1/store/checkout",
+            None,
+            Some(
+                &json!({
+                    "email": "shopper@example.test",
+                    "idempotency_key": format!("mix-key-{idx}"),
+                    "lines": [
+                        {"product_id": p1, "quantity": 1},
+                        {"product_id": p2, "quantity": 1}
+                    ]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status, 422, "{label} must return 422");
+        let text = String::from_utf8_lossy(&resp.body);
+        assert!(!text.contains(&vendor_a.to_string()));
+        assert!(!text.contains(&vendor_b.to_string()));
+        assert!(!text.contains(&p1.to_string()));
+        assert!(!text.contains(&p2.to_string()));
+    }
+
+    assert_eq!(count_rows(&store, "orders").await, 0);
+    assert_eq!(stock_levels(&store, &cookie, wh_a, prod_a_usd).await.1, 0);
+    assert_eq!(stock_levels(&store, &cookie, wh_a, prod_a_eur).await.1, 0);
+    assert_eq!(stock_levels(&store, &cookie, wh_b, prod_b_usd).await.1, 0);
+    assert_eq!(stock_levels(&store, &cookie, wh_b, prod_b_eur).await.1, 0);
+}
+
+#[tokio::test]
+async fn reserves_lines_and_creates_pending_order() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, ALL_PERMS).await;
+
+    let vendor_id = create_vendor(&store, &cookie, "Fake Multi Vendor").await;
+    // Create lower-id product first, then higher-id product so request order puts higher-id first.
+    let (prod_low, variants_low) = create_product(
+        &store,
+        &cookie,
+        vendor_id,
+        "SKU-MULTI-LOW",
+        "USD",
+        1000,
+        json!([
+            {"sku": "SKU-MULTI-LOW-S", "size": "S", "color": "Blue", "price_minor": 1500},
+            {"sku": "SKU-MULTI-LOW-M", "size": "M", "color": "Green"}
+        ]),
+    )
+    .await;
+    let (prod_high, _) = create_product(
+        &store,
+        &cookie,
+        vendor_id,
+        "SKU-MULTI-HIGH",
+        "USD",
+        2000,
+        json!([]),
+    )
+    .await;
+    assert!(prod_high > prod_low, "UUIDv7 second product has higher id");
+
+    let wh_id = create_warehouse(&store, &cookie, vendor_id, "WH-MULTI-1").await;
+    set_stock(&store, &cookie, wh_id, prod_low, 10).await;
+    set_stock(&store, &cookie, wh_id, prod_high, 5).await;
+
+    // 4-line cart: high product (qty 2), priced variant of low (qty 1), unpriced variant of low (qty 2), repeat high product (qty 3 -> exact available 5!).
+    let resp = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "multi@example.test",
+                "idempotency_key": "multi-cart-001",
+                "lines": [
+                    {"product_id": prod_high, "quantity": 2},
+                    {"product_id": prod_low, "variant_id": variants_low[0], "quantity": 1},
+                    {"product_id": prod_low, "variant_id": variants_low[1], "quantity": 2},
+                    {"product_id": prod_high, "quantity": 3}
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status, 201, "4-line cart returns 201");
+    let body: Value = serde_json::from_slice(&resp.body).expect("json");
+    assert_shopper_order_keys(&body);
+
+    // Line subtotals: 2*2000=4000, 1*1500=1500, 2*1000=2000, 3*2000=6000 => subtotal 13500, tax 1350, total 14850.
+    assert_eq!(body["subtotal_minor"], 13500);
+    assert_eq!(body["tax_minor"], 1350);
+    assert_eq!(body["tax_bps"], 1000);
+    assert_eq!(body["total_minor"], 14850);
+    assert_eq!(body["state"], "pending");
+
+    let lines = body["lines"].as_array().expect("lines");
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0]["product_id"], prod_high.to_string());
+    assert_eq!(lines[0]["quantity"], 2);
+    assert_eq!(lines[0]["unit_price_minor"], 2000);
+    assert_eq!(lines[0]["line_subtotal_minor"], 4000);
+    assert_eq!(lines[1]["product_id"], prod_low.to_string());
+    assert_eq!(lines[1]["variant_id"], variants_low[0].to_string());
+    assert_eq!(lines[1]["unit_price_minor"], 1500);
+    assert_eq!(lines[2]["product_id"], prod_low.to_string());
+    assert_eq!(lines[2]["variant_id"], variants_low[1].to_string());
+    assert_eq!(lines[2]["unit_price_minor"], 1000);
+    assert_eq!(lines[3]["product_id"], prod_high.to_string());
+    assert_eq!(lines[3]["quantity"], 3);
+    assert_eq!(lines[3]["line_subtotal_minor"], 6000);
+
+    // Reserved stock equals ordered quantity per product (prod_high exact available = 5!).
+    assert_eq!(
+        stock_levels(&store, &cookie, wh_id, prod_high).await,
+        (5, 5, 0)
+    );
+    assert_eq!(
+        stock_levels(&store, &cookie, wh_id, prod_low).await,
+        (10, 3, 7)
+    );
+
+    // Verify stored order DB invariants: multi-line has NULL legacy scalars, pending, shipping=0, discount=0, no payment_ref.
+    let order_id = Uuid::parse_str(body["id"].as_str().expect("id")).expect("uuid");
+    let order_db = sqlx::query(
+        "SELECT state, payment_ref, shipping_minor, discount_minor, \
+                warehouse_id, product_id, quantity, reservation_id \
+         FROM orders WHERE id = $1",
+    )
+    .bind(order_id)
+    .fetch_one(store.pool())
+    .await
+    .expect("read order db");
+    assert_eq!(order_db.get::<String, _>("state"), "pending");
+    assert_eq!(order_db.get::<Option<String>, _>("payment_ref"), None);
+    assert_eq!(order_db.get::<i64, _>("shipping_minor"), 0);
+    assert_eq!(order_db.get::<i64, _>("discount_minor"), 0);
+    assert_eq!(order_db.get::<Option<Uuid>, _>("warehouse_id"), None);
+    assert_eq!(order_db.get::<Option<Uuid>, _>("product_id"), None);
+    assert_eq!(order_db.get::<Option<i64>, _>("quantity"), None);
+    assert_eq!(order_db.get::<Option<Uuid>, _>("reservation_id"), None);
+
+    // Each line has its own active reservation expiring ~24h from now.
+    let res_rows = sqlx::query(
+        "SELECT r.id, r.status, EXTRACT(EPOCH FROM (r.expires_at - NOW()))::bigint AS ttl_secs \
+         FROM order_lines l JOIN stock_reservations r ON r.id = l.reservation_id \
+         WHERE l.order_id = $1",
+    )
+    .bind(order_id)
+    .fetch_all(store.pool())
+    .await
+    .expect("read line reservations");
+    assert_eq!(res_rows.len(), 4);
+    let distinct_res: BTreeSet<Uuid> = res_rows.iter().map(|r| r.get("id")).collect();
+    assert_eq!(distinct_res.len(), 4);
+    for row in &res_rows {
+        assert_eq!(row.get::<String, _>("status"), "active");
+        let ttl: i64 = row.get("ttl_secs");
+        assert!(
+            (86_000..=86_500).contains(&ttl),
+            "reservation ttl ~24h, got {ttl}"
+        );
+    }
+
+    // Outbox event has line_count == 4 and no email; audit has 1 row and no email.
+    let outbox = sqlx::query(
+        "SELECT payload, payload::text AS raw FROM outbox_events \
+         WHERE topic = 'order.placed' AND payload->>'order_id' = $1",
+    )
+    .bind(order_id.to_string())
+    .fetch_all(store.pool())
+    .await
+    .expect("outbox");
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].get::<Value, _>("payload")["line_count"], 4);
+    assert!(
+        !outbox[0]
+            .get::<String, _>("raw")
+            .contains("multi@example.test")
+    );
+
+    let audits = sqlx::query(
+        "SELECT payload::text AS raw FROM audit_events \
+         WHERE subject = $1 AND action = 'order.guest_checkout'",
+    )
+    .bind(order_id.to_string())
+    .fetch_all(store.pool())
+    .await
+    .expect("audit");
+    assert_eq!(audits.len(), 1);
+    assert!(
+        !audits[0]
+            .get::<Option<String>, _>("raw")
+            .unwrap_or_default()
+            .contains("multi@example.test")
+    );
+
+    // A one-line order populates all four legacy scalars.
+    set_stock(&store, &cookie, wh_id, prod_low, 120).await;
+    let one_line = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "one@example.test",
+                "idempotency_key": "one-line-legacy-001",
+                "lines": [{"product_id": prod_low, "quantity": 1}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(one_line.status, 201);
+    let one_body: Value = serde_json::from_slice(&one_line.body).expect("json");
+    let one_id = Uuid::parse_str(one_body["id"].as_str().expect("id")).expect("uuid");
+    let one_db = sqlx::query(
+        "SELECT warehouse_id, product_id, quantity, reservation_id FROM orders WHERE id = $1",
+    )
+    .bind(one_id)
+    .fetch_one(store.pool())
+    .await
+    .expect("read one-line order");
+    assert!(one_db.get::<Option<Uuid>, _>("warehouse_id").is_some());
+    assert_eq!(one_db.get::<Option<Uuid>, _>("product_id"), Some(prod_low));
+    assert_eq!(one_db.get::<Option<i64>, _>("quantity"), Some(1));
+    assert!(one_db.get::<Option<Uuid>, _>("reservation_id").is_some());
+
+    // A cart of exactly 100 lines succeeds.
+    let lines_100: Vec<Value> = (0..100)
+        .map(|_| json!({"product_id": prod_low, "quantity": 1}))
+        .collect();
+    let max_resp = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "hundred@example.test",
+                "idempotency_key": "max-lines-100",
+                "lines": lines_100
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(max_resp.status, 201, "100-line cart succeeds");
+    let max_body: Value = serde_json::from_slice(&max_resp.body).expect("json");
+    assert_eq!(max_body["lines"].as_array().expect("lines").len(), 100);
+}
+
+#[tokio::test]
+async fn insufficient_stock_rolls_back_all() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, ALL_PERMS).await;
+
+    let vendor_id = create_vendor(&store, &cookie, "Fake Rollback Vendor").await;
+    let (prod_ok, _) = create_product(
+        &store,
+        &cookie,
+        vendor_id,
+        "SKU-RB-OK",
+        "USD",
+        1000,
+        json!([]),
+    )
+    .await;
+    let (prod_short, _) = create_product(
+        &store,
+        &cookie,
+        vendor_id,
+        "SKU-RB-SHORT",
+        "USD",
+        1000,
+        json!([]),
+    )
+    .await;
+    let wh_id = create_warehouse(&store, &cookie, vendor_id, "WH-RB-1").await;
+    set_stock(&store, &cookie, wh_id, prod_ok, 10).await;
+    set_stock(&store, &cookie, wh_id, prod_short, 1).await;
+
+    let orders_before = count_rows(&store, "orders").await;
+    let lines_before = count_rows(&store, "order_lines").await;
+    let res_before = count_rows(&store, "stock_reservations").await;
+    let outbox_before = count_rows(&store, "outbox_events").await;
+    let audit_before = count_rows(&store, "audit_events").await;
+
+    let resp = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "short@example.test",
+                "idempotency_key": "short-cart-001",
+                "lines": [
+                    {"product_id": prod_ok, "quantity": 4},
+                    {"product_id": prod_short, "quantity": 2}
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status, 409);
+
+    assert_eq!(
+        stock_levels(&store, &cookie, wh_id, prod_ok).await,
+        (10, 0, 10)
+    );
+    assert_eq!(
+        stock_levels(&store, &cookie, wh_id, prod_short).await,
+        (1, 0, 1)
+    );
+    assert_eq!(count_rows(&store, "orders").await, orders_before);
+    assert_eq!(count_rows(&store, "order_lines").await, lines_before);
+    assert_eq!(count_rows(&store, "stock_reservations").await, res_before);
+    assert_eq!(count_rows(&store, "outbox_events").await, outbox_before);
+    assert_eq!(count_rows(&store, "audit_events").await, audit_before);
+
+    // Quantity i64::MAX also returns 409 and changes nothing.
+    let huge = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "short@example.test",
+                "idempotency_key": "short-cart-max",
+                "lines": [
+                    {"product_id": prod_ok, "quantity": i64::MAX}
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(huge.status, 409);
+    assert_eq!(count_rows(&store, "orders").await, orders_before);
+    assert_eq!(
+        stock_levels(&store, &cookie, wh_id, prod_ok).await,
+        (10, 0, 10)
+    );
+}
