@@ -14,6 +14,7 @@ pub const PROVIDER_ID: &str = "ecomrust.tax.india-gst";
 
 /// Operator configuration for the India GST plugin.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct GstConfig {
     /// Map of numeric HSN/SAC code to total GST rate in basis points (`0..=10_000`).
     pub hsn_rates: BTreeMap<String, i32>,
@@ -219,9 +220,23 @@ pub fn calculate_tax_json(input: &[u8]) -> Value {
                 "message": format!("line {} HSN '{hsn}' is not configured in hsn_rates", line.line_index),
             });
         };
+        if !(0..=10_000).contains(&rate_bps) {
+            return json!({
+                "ok": false,
+                "code": "invalid_rate_bps",
+                "message": format!("line {} HSN '{hsn}' rate_bps {rate_bps} outside 0..=10000", line.line_index),
+            });
+        }
+        if line.taxable_minor < 0 {
+            return json!({
+                "ok": false,
+                "code": "invalid_taxable_amount",
+                "message": format!("line {} taxable_minor cannot be negative", line.line_index),
+            });
+        }
 
-        let taxable = i128::from(line.taxable_minor.max(0));
-        let rate = i128::from(rate_bps.max(0));
+        let taxable = i128::from(line.taxable_minor);
+        let rate = i128::from(rate_bps);
 
         let (cgst, sgst, utgst, igst) = if origin == ship_to {
             let half = round_half_up(taxable * rate, 20_000);
@@ -365,6 +380,10 @@ mod tests {
             br#"{"hsn_rates":{"6109":1200},"union_territories_without_legislature":["MH"]}"#,
         );
         assert_eq!(bad_ut["ok"], false);
+
+        let unknown_field =
+            validate_config_json(br#"{"hsn_rates":{"6109":1200},"union_territories":["04"]}"#);
+        assert_eq!(unknown_field["ok"], false);
     }
 
     #[test]

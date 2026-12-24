@@ -31,6 +31,7 @@ fn v2_wasm(validator_body: &str) -> Vec<u8> {
             (local.set $p (global.get $heap))
             (global.set $heap (i32.add (global.get $heap) (local.get $len)))
             (local.get $p))
+          (func (export "ecomrust_calculate_tax") (param i32) (param i32) (result i64) (i64.const 0))
           (func (export "compute") (param i32) (param i32) (result i64) (i64.const 0))
           (func (export "ecomrust_validate_config") (param i32) (param i32) (result i64)
             (i64.or (i64.shl (i64.const 0) (i64.const 32)) (i64.const {len})))
@@ -132,7 +133,7 @@ async fn tax_seam_accepts_one_zero_capability_v2_plugin_and_refuses_the_rest() {
         "ecomrust.tax.a",
         "tax",
         ABI_VERSION_V2,
-        "compute",
+        "ecomrust_calculate_tax",
         &wasm,
         vec![],
     );
@@ -144,7 +145,7 @@ async fn tax_seam_accepts_one_zero_capability_v2_plugin_and_refuses_the_rest() {
         "ecomrust.tax.b",
         "tax",
         ABI_VERSION_V2,
-        "compute",
+        "ecomrust_calculate_tax",
         &wasm,
         vec![],
     );
@@ -201,7 +202,7 @@ async fn plugin_config_is_validated_by_the_plugin_before_it_is_stored() {
         "ecomrust.tax.cfg",
         "tax",
         ABI_VERSION_V2,
-        "compute",
+        "ecomrust_calculate_tax",
         &accepting,
         vec![],
     );
@@ -258,7 +259,7 @@ async fn plugin_config_is_validated_by_the_plugin_before_it_is_stored() {
         "ecomrust.payment.strict",
         "payment",
         ABI_VERSION_V2,
-        "compute",
+        "ecomrust_calculate_tax",
         &rejecting,
         vec![],
     );
@@ -366,7 +367,7 @@ async fn tax_swap_replaces_the_single_tax_plugin() {
         "ecomrust.tax.old",
         "tax",
         ABI_VERSION_V2,
-        "compute",
+        "ecomrust_calculate_tax",
         &wasm,
         vec![],
     );
@@ -381,7 +382,7 @@ async fn tax_swap_replaces_the_single_tax_plugin() {
         "ecomrust.tax.new",
         "tax",
         ABI_VERSION_V2,
-        "compute",
+        "ecomrust_calculate_tax",
         &wasm,
         vec![],
     );
