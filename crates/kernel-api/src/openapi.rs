@@ -85,11 +85,11 @@ async fn openapi_spec() -> Json<Value> {
                 "post": { "summary": "Commit an active stock reservation" }
             },
             "/v1/orders": {
-                "get": { "summary": "List orders within caller scope" },
+                "get": { "summary": "List orders within caller scope. Includes guest_email on guest-checkout orders." },
                 "post": { "summary": "Create an unpaid order with atomic stock reservation and tax lines" }
             },
             "/v1/orders/{id}": {
-                "get": { "summary": "Get order by ID within caller scope" }
+                "get": { "summary": "Get order by ID within caller scope. Includes guest_email on guest-checkout orders." }
             },
             "/v1/orders/{id}/authorize": {
                 "post": { "summary": "Authorize payment (pending -> authorized). An installed payment plugin is called first; with no payment plugin the manual payment_ref is stored." }
@@ -133,6 +133,7 @@ async fn openapi_spec() -> Json<Value> {
         for extra in [
             product_media_paths(),
             store_paths(),
+            guest_checkout_paths(),
             order_draft_paths(),
             promotion_paths(),
             fulfillment_paths(),
@@ -287,6 +288,51 @@ fn store_paths() -> Value {
                     "summary": "Download stored media bytes for an active product. This read needs no staff session. The response uses the stored content type and nosniff. A missing file returns 404."
                 }
             }
+    })
+}
+
+/// Public guest checkout and confirmation paths. Built apart from the main document so the
+/// `json!` macro stays within its recursion limit.
+fn guest_checkout_paths() -> Value {
+    json!({
+        "/v1/store/checkout": {
+            "post": {
+                "summary": "Place a guest checkout order for one vendor cart. This call needs no staff session. Body requires email, idempotency_key, and lines (product_id, quantity, optional variant_id). The kernel chooses the covering vendor warehouse. Returns 201 on create, 200 on repeat with matching email, 409 on insufficient stock or foreign key, and 422 on mixed vendor or currency.",
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["email", "idempotency_key", "lines"],
+                                "properties": {
+                                    "email": { "type": "string" },
+                                    "idempotency_key": { "type": "string" },
+                                    "lines": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "required": ["product_id", "quantity"],
+                                            "properties": {
+                                                "product_id": { "type": "string", "format": "uuid" },
+                                                "variant_id": { "type": "string", "format": "uuid" },
+                                                "quantity": { "type": "integer" }
+                                            },
+                                            "additionalProperties": false
+                                        }
+                                    }
+                                },
+                                "additionalProperties": false
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/v1/store/orders/{id}": {
+            "get": {
+                "summary": "Read a placed guest order confirmation. This read needs no staff session. Send the shopper email in the x-ecom-guest-email header; a missing or mismatched email, staff order, or unknown id returns 404."
+            }
+        }
     })
 }
 

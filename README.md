@@ -36,7 +36,11 @@ Shoppers read the public catalog with no staff session. The four reads are `GET 
 
 A public product includes `id`, `vendor_id`, `title`, `currency`, `price_minor`, and `variants`. A public variant includes `id`, `size`, `color`, and `price_minor`. Variant `price_minor` is the effective price. A public media item includes `id`, `product_id`, `content_type`, `byte_size`, and `created_at`.
 
-An inactive or missing product returns 404. A media download returns stored bytes only when the file is a regular file inside the media directory. Staff `/v1/products` routes still require a session. The public catalog has no pagination, no vendor filter, and no guest checkout.
+An inactive or missing product returns 404. A media download returns stored bytes only when the file is a regular file inside the media directory. Staff `/v1/products` routes still require a session. The public catalog has no pagination and no vendor filter.
+
+Shoppers place a guest order with `POST /v1/store/checkout`, needing no staff session. The JSON body sends `email`, `idempotency_key`, and `lines` (`product_id`, `quantity`, optional `variant_id`), and never a `warehouse_id`: the kernel chooses a covering warehouse owned by the cart's vendor. Mixed-vendor or mixed-currency carts are rejected with 422. A new checkout returns 201 with one pending order and every line reserved atomically; repeating the same `idempotency_key` and email returns 200 with the original order without reserving stock again.
+
+Shoppers read a placed guest order with `GET /v1/store/orders/{id}` and the matching shopper email in the `x-ecom-guest-email` header (no staff session). Missing, mismatched, staff, or unknown reads return 404. Staff order reads (`GET /v1/orders` and `GET /v1/orders/{id}`) include `guest_email` on guest orders and still require a staff session.
 
 ```
 assets/brand/ecomrust-svg-black-logo.svg
