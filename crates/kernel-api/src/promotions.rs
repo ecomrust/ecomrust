@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::catalog::{authenticate_session, authorize_user, map_write_error};
-use crate::orders::{OrderResponse, adjusted_totals, error_response};
+use crate::orders::{OrderResponse, error_response, promotion_discount_minor};
 
 /// Request body for `POST /v1/promotions`.
 #[derive(Debug, Deserialize)]
@@ -203,21 +203,61 @@ pub async fn apply_promotion_route(
         }
     };
 
-    let (discount_minor, tax_minor, tax_lines, total_minor) = adjusted_totals(
+    let mut lines = match tx.list_order_lines(row.id).await {
+        Ok(lines) => lines,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return internal(err);
+        }
+    };
+    let discount_minor = promotion_discount_minor(row.subtotal_minor, Some(&promotion));
+    let tax_plugin = match crate::tax::find_installed_tax_plugin(&mut tx).await {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return internal(err);
+        }
+    };
+    let tax_input_lines = match crate::tax::load_order_tax_input_lines(&mut tx, &lines).await {
+        Ok(l) => l,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return internal(err);
+        }
+    };
+    let tax_outcome = match crate::tax::compute_tax(
         row.subtotal_minor,
         i64::from(row.tax_bps),
-        Some(&promotion),
+        discount_minor,
         row.shipping_minor,
-    );
+        row.ship_to_state_code.as_deref(),
+        &tax_input_lines,
+        tax_plugin.as_ref(),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return err.into_response();
+        }
+    };
+    if !lines.is_empty() {
+        crate::tax::apply_line_snapshots(&mut lines, &tax_outcome.line_snapshots);
+        if let Err(err) = tx.replace_order_lines(row.id, &lines).await {
+            let _ = tx.rollback().await;
+            return internal(err);
+        }
+    }
     let update = DraftOrderUpdate {
         id: row.id,
         expected_state: &row.state,
         next_state: &row.state,
         currency: &row.currency,
         subtotal_minor: row.subtotal_minor,
-        tax_minor,
-        tax_lines,
-        total_minor,
+        tax_minor: tax_outcome.tax_minor,
+        tax_lines: tax_outcome.tax_lines,
+        total_minor: tax_outcome.total_minor,
         warehouse_id: row.warehouse_id,
         product_id: row.product_id,
         quantity: row.quantity,
@@ -227,6 +267,7 @@ pub async fn apply_promotion_route(
         discount_minor,
         shipping_minor: row.shipping_minor,
         shipping_quote_id: row.shipping_quote_id,
+        tax_provider: tax_outcome.tax_provider.as_deref(),
     };
     let updated = match tx.update_draft_order(&update).await {
         Ok(Some(updated)) => updated,
@@ -468,12 +509,46 @@ pub async fn quote_shipping_route(
         },
         None => None,
     };
-    let (discount_minor, tax_minor, tax_lines, total_minor) = adjusted_totals(
+    let mut lines = lines;
+    let discount_minor = promotion_discount_minor(row.subtotal_minor, promotion.as_ref());
+    let tax_plugin = match crate::tax::find_installed_tax_plugin(&mut tx).await {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return internal(err);
+        }
+    };
+    let tax_input_lines = match crate::tax::load_order_tax_input_lines(&mut tx, &lines).await {
+        Ok(l) => l,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return internal(err);
+        }
+    };
+    let tax_outcome = match crate::tax::compute_tax(
         row.subtotal_minor,
         i64::from(row.tax_bps),
-        promotion.as_ref(),
+        discount_minor,
         rate.amount_minor,
-    );
+        row.ship_to_state_code.as_deref(),
+        &tax_input_lines,
+        tax_plugin.as_ref(),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return err.into_response();
+        }
+    };
+    if !lines.is_empty() {
+        crate::tax::apply_line_snapshots(&mut lines, &tax_outcome.line_snapshots);
+        if let Err(err) = tx.replace_order_lines(row.id, &lines).await {
+            let _ = tx.rollback().await;
+            return internal(err);
+        }
+    }
 
     let quote = ShippingQuoteRow {
         id: Uuid::now_v7(),
@@ -496,9 +571,9 @@ pub async fn quote_shipping_route(
         next_state: &row.state,
         currency: &row.currency,
         subtotal_minor: row.subtotal_minor,
-        tax_minor,
-        tax_lines,
-        total_minor,
+        tax_minor: tax_outcome.tax_minor,
+        tax_lines: tax_outcome.tax_lines,
+        total_minor: tax_outcome.total_minor,
         warehouse_id: row.warehouse_id,
         product_id: row.product_id,
         quantity: row.quantity,
@@ -508,6 +583,7 @@ pub async fn quote_shipping_route(
         discount_minor,
         shipping_minor: stored_quote.amount_minor,
         shipping_quote_id: Some(stored_quote.id),
+        tax_provider: tax_outcome.tax_provider.as_deref(),
     };
     let updated = match tx.update_draft_order(&update).await {
         Ok(Some(updated)) => updated,

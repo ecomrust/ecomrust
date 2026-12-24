@@ -868,6 +868,8 @@ pub struct DraftOrderUpdate<'a> {
     pub shipping_minor: i64,
     /// Chosen shipping quote UUID written with this totals update.
     pub shipping_quote_id: Option<Uuid>,
+    /// Tax provider identifier (`None` for manual fallback).
+    pub tax_provider: Option<&'a str>,
 }
 
 /// Vendor-scoped promotion row.

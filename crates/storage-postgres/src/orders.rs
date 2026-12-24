@@ -255,6 +255,7 @@ impl OrderOutboxPort for PgTx {
                  discount_minor = $15, \
                  shipping_minor = $16, \
                  shipping_quote_id = $17, \
+                 tax_provider = $18, \
                  updated_at = now() \
              WHERE id = $1 AND state = $2 \
              RETURNING {ORDER_COLUMNS}"
@@ -277,6 +278,7 @@ impl OrderOutboxPort for PgTx {
             .bind(u.discount_minor)
             .bind(u.shipping_minor)
             .bind(u.shipping_quote_id)
+            .bind(u.tax_provider)
             .fetch_optional(&mut **tx)
             .await
             .map_err(crate::error_map::map_sqlx)?;

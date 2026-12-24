@@ -24,7 +24,8 @@ async fn headquarters(store: &storage_postgres::PgStore) -> String {
                     "plugin.manage",
                     "catalog.write",
                     "inventory.manage",
-                    "vendor.create"
+                    "vendor.create",
+                    "order.write"
                 ]
             })
             .to_string(),
@@ -304,4 +305,144 @@ async fn india_gst_wasm_plugin_installs_configures_and_taxes_guest_checkouts() {
     )
     .await;
     assert_eq!(missing_state.status, 422);
+
+    // 8. Applying a promotion to a pending GST order recalculates GST on post-discount value
+    //    and updates per-line snapshots (never falls back to manual 10% tax).
+    let promo = oneshot(
+        &store,
+        "POST",
+        "/v1/promotions",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "code": "SAVE10",
+                "kind": "percent_bps",
+                "value": 1000
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        promo.status,
+        201,
+        "promo create failed: {}",
+        String::from_utf8_lossy(&promo.body)
+    );
+    let applied = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/orders/{intra_order_id}/promotion"),
+        Some(&cookie),
+        Some(&json!({ "code": "SAVE10" }).to_string()),
+    )
+    .await;
+    assert_eq!(
+        applied.status,
+        200,
+        "apply promo failed: {}",
+        String::from_utf8_lossy(&applied.body)
+    );
+    let applied_json: Value = serde_json::from_slice(&applied.body).unwrap();
+    // 1000 subtotal - 100 discount = 900 taxable; 12% GST = 108 (54 CGST + 54 SGST); total = 1008.
+    assert_eq!(applied_json["discount_minor"], 100);
+    assert_eq!(applied_json["tax_minor"], 108);
+    assert_eq!(applied_json["total_minor"], 1008);
+    let mut tx = store.begin().await.expect("begin");
+    let updated_lines = tx.list_order_lines(intra_order_id).await.expect("lines");
+    tx.commit().await.expect("commit");
+    assert_eq!(updated_lines[0].discount_minor, 100);
+    assert_eq!(updated_lines[0].tax_minor, 108);
+    assert_eq!(updated_lines[0].cgst_minor, 54);
+    assert_eq!(updated_lines[0].sgst_minor, 54);
+    assert_eq!(
+        updated_lines[0].tax_provider.as_deref(),
+        Some("ecomrust.tax.india-gst")
+    );
+
+    // 9. Draft orders also route through the single tax seam (fail closed without state,
+    //    succeed and persist snapshots with ship_to_state_code).
+    let draft_no_state = oneshot(
+        &store,
+        "POST",
+        "/v1/order-drafts",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "idempotency_key": "gst-draft-nostate"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(draft_no_state.status, 201);
+    let draft_ns_id: Uuid = serde_json::from_slice::<Value>(&draft_no_state.body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let put_ns = oneshot(
+        &store,
+        "PUT",
+        &format!("/v1/order-drafts/{draft_ns_id}"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "lines": [{ "product_id": prod_id, "warehouse_id": wh_id, "quantity": 1 }]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(put_ns.status, 422);
+
+    let draft_ok = oneshot(
+        &store,
+        "POST",
+        "/v1/order-drafts",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "idempotency_key": "gst-draft-ok",
+                "ship_to_state_code": "27"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(draft_ok.status, 201);
+    let draft_ok_id: Uuid = serde_json::from_slice::<Value>(&draft_ok.body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let put_ok = oneshot(
+        &store,
+        "PUT",
+        &format!("/v1/order-drafts/{draft_ok_id}"),
+        Some(&cookie),
+        Some(
+            &json!({
+                "lines": [{ "product_id": prod_id, "warehouse_id": wh_id, "quantity": 1 }]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(put_ok.status, 200);
+    let place_ok = oneshot(
+        &store,
+        "POST",
+        &format!("/v1/order-drafts/{draft_ok_id}/place"),
+        Some(&cookie),
+        Some(&json!({ "idempotency_key": "gst-draft-place-1" }).to_string()),
+    )
+    .await;
+    assert_eq!(place_ok.status, 200);
+    let place_json: Value = serde_json::from_slice(&place_ok.body).unwrap();
+    assert_eq!(place_json["tax_minor"], 120);
+    assert_eq!(place_json["total_minor"], 1120);
 }

@@ -13,7 +13,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use storage_contract::{InstalledPluginRow, OrderLineRow, PluginPort};
+use storage_contract::{
+    CatalogInventoryPort, InstalledPluginRow, OrderLineRow, PersistError, PluginPort,
+};
 
 use crate::orders::compute_manual_tax_lines;
 
@@ -103,6 +105,43 @@ pub(crate) struct ActiveTaxPlugin {
     pub plugin: InstalledPluginRow,
     /// Optional stored JSON configuration document.
     pub config: Option<Value>,
+}
+
+/// Load `TaxInputLine` metadata (product `tax_code` and warehouse `state_code`) for stored order lines.
+pub(crate) async fn load_order_tax_input_lines<T: CatalogInventoryPort>(
+    tx: &mut T,
+    lines: &[OrderLineRow],
+) -> Result<Vec<TaxInputLine>, PersistError> {
+    let warehouses = tx.list_warehouses().await?;
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let product = tx.find_product(line.product_id).await?;
+        let origin_state_code = warehouses
+            .iter()
+            .find(|w| w.id == line.warehouse_id)
+            .and_then(|w| w.state_code.clone());
+        out.push(TaxInputLine {
+            line_subtotal_minor: line.line_subtotal_minor,
+            hsn_code: product.and_then(|p| p.tax_code),
+            origin_state_code,
+        });
+    }
+    Ok(out)
+}
+
+/// Apply computed per-line tax snapshots onto mutable `OrderLineRow`s.
+pub(crate) fn apply_line_snapshots(lines: &mut [OrderLineRow], snapshots: &[LineTaxSnapshot]) {
+    for (line, snap) in lines.iter_mut().zip(snapshots.iter()) {
+        line.discount_minor = snap.discount_minor;
+        line.tax_minor = snap.tax_minor;
+        line.cgst_minor = snap.cgst_minor;
+        line.sgst_minor = snap.sgst_minor;
+        line.utgst_minor = snap.utgst_minor;
+        line.igst_minor = snap.igst_minor;
+        line.hsn_code = snap.hsn_code.clone();
+        line.tax_rate_bps = snap.tax_rate_bps;
+        line.tax_provider = snap.tax_provider.clone();
+    }
 }
 
 /// Load the single installed `tax` plugin and its configuration, if any.
@@ -219,8 +258,9 @@ pub(crate) async fn compute_tax(
 
     let wasm = active.plugin.artifact_bytes.clone();
     let plugin_id = active.plugin.id.clone();
+    let entrypoint = active.plugin.entrypoint.clone();
     let output_bytes = tokio::task::spawn_blocking(move || {
-        plugin_host::call_json_v2(&wasm, TAX_CALCULATE_EXPORT, &input_bytes)
+        plugin_host::call_json_v2(&wasm, &entrypoint, &input_bytes)
     })
     .await
     .map_err(|err| TaxSeamError::PluginFailure(format!("tax plugin task join failed: {err}")))?
@@ -229,6 +269,26 @@ pub(crate) async fn compute_tax(
     let response: PluginTaxResponse = serde_json::from_slice(&output_bytes)
         .map_err(|err| TaxSeamError::PluginFailure(format!("invalid tax plugin output: {err}")))?;
 
+    validate_plugin_tax_response(
+        response,
+        &plugin_id,
+        subtotal_minor,
+        clamped_discount,
+        shipping_minor,
+        lines,
+        &discounts,
+    )
+}
+
+fn validate_plugin_tax_response(
+    response: PluginTaxResponse,
+    plugin_id: &str,
+    subtotal_minor: i64,
+    clamped_discount: i64,
+    shipping_minor: i64,
+    lines: &[TaxInputLine],
+    discounts: &[i64],
+) -> Result<TaxOutcome, TaxSeamError> {
     if !response.ok {
         return Err(TaxSeamError::Validation {
             code: response
@@ -240,7 +300,7 @@ pub(crate) async fn compute_tax(
         });
     }
 
-    let provider = response.provider.unwrap_or(plugin_id);
+    let provider = response.provider.unwrap_or_else(|| plugin_id.to_owned());
     let out_lines = response.lines.unwrap_or_default();
     if out_lines.len() != lines.len() {
         return Err(TaxSeamError::PluginFailure(format!(
@@ -253,9 +313,44 @@ pub(crate) async fn compute_tax(
     let mut line_snapshots = Vec::with_capacity(lines.len());
     let mut sum_tax = 0i64;
     for (idx, out_line) in out_lines.into_iter().enumerate() {
+        if out_line.tax_minor < 0
+            || out_line.cgst_minor < 0
+            || out_line.sgst_minor < 0
+            || out_line.utgst_minor < 0
+            || out_line.igst_minor < 0
+        {
+            return Err(TaxSeamError::PluginFailure(format!(
+                "tax plugin returned negative tax on line {idx}"
+            )));
+        }
+        if !(0..=10_000).contains(&out_line.tax_rate_bps) {
+            return Err(TaxSeamError::PluginFailure(format!(
+                "tax plugin returned out-of-range tax_rate_bps {} on line {idx}",
+                out_line.tax_rate_bps
+            )));
+        }
+        let component_sum = out_line
+            .cgst_minor
+            .checked_add(out_line.sgst_minor)
+            .and_then(|v| v.checked_add(out_line.utgst_minor))
+            .and_then(|v| v.checked_add(out_line.igst_minor))
+            .ok_or_else(|| {
+                TaxSeamError::PluginFailure(format!(
+                    "tax plugin component sum overflowed on line {idx}"
+                ))
+            })?;
+        if component_sum != out_line.tax_minor {
+            return Err(TaxSeamError::PluginFailure(format!(
+                "tax plugin component sum {component_sum} != tax_minor {} on line {idx}",
+                out_line.tax_minor
+            )));
+        }
+
         let disc = discounts.get(idx).copied().unwrap_or(0);
         let line_tax = out_line.tax_minor;
-        sum_tax = sum_tax.saturating_add(line_tax);
+        sum_tax = sum_tax.checked_add(line_tax).ok_or_else(|| {
+            TaxSeamError::PluginFailure("tax plugin total tax overflowed".to_owned())
+        })?;
         line_snapshots.push(LineTaxSnapshot {
             discount_minor: disc,
             tax_minor: line_tax,
@@ -269,12 +364,36 @@ pub(crate) async fn compute_tax(
         });
     }
 
-    let tax_minor = response.tax_minor.unwrap_or(sum_tax);
-    let tax_lines = response.tax_lines.unwrap_or_else(|| json!([]));
+    let tax_minor = match response.tax_minor {
+        Some(v) if v < 0 => {
+            return Err(TaxSeamError::PluginFailure(
+                "tax plugin returned negative order tax_minor".to_owned(),
+            ));
+        }
+        Some(v) if v != sum_tax => {
+            return Err(TaxSeamError::PluginFailure(format!(
+                "tax plugin order tax_minor {v} != sum of line taxes {sum_tax}"
+            )));
+        }
+        Some(v) => v,
+        None => sum_tax,
+    };
+
+    let tax_lines = match response.tax_lines {
+        Some(v) if !v.is_array() => {
+            return Err(TaxSeamError::PluginFailure(
+                "tax plugin returned non-array tax_lines".to_owned(),
+            ));
+        }
+        Some(v) => v,
+        None => json!([]),
+    };
+
     let total_minor = subtotal_minor
-        .saturating_sub(clamped_discount)
-        .saturating_add(tax_minor)
-        .saturating_add(shipping_minor);
+        .checked_sub(clamped_discount)
+        .and_then(|v| v.checked_add(tax_minor))
+        .and_then(|v| v.checked_add(shipping_minor))
+        .ok_or_else(|| TaxSeamError::PluginFailure("order total overflowed".to_owned()))?;
 
     Ok(TaxOutcome {
         tax_minor,
@@ -363,5 +482,107 @@ mod tests {
         assert_eq!(allocate_discount(&[50, 50], 500), vec![50, 50]);
         // Zero discount.
         assert_eq!(allocate_discount(&[100, 200], 0), vec![0, 0]);
+    }
+
+    #[test]
+    fn rejects_invalid_plugin_tax_outputs() {
+        let lines = vec![TaxInputLine {
+            line_subtotal_minor: 1000,
+            hsn_code: Some("6109".to_owned()),
+            origin_state_code: Some("27".to_owned()),
+        }];
+        let discounts = vec![0];
+
+        // Negative line tax -> PluginFailure.
+        let neg = PluginTaxResponse {
+            ok: true,
+            code: None,
+            message: None,
+            provider: Some("p".to_owned()),
+            tax_minor: Some(-10),
+            tax_lines: Some(json!([])),
+            lines: Some(vec![PluginTaxOutputLine {
+                tax_minor: -10,
+                cgst_minor: 0,
+                sgst_minor: 0,
+                utgst_minor: 0,
+                igst_minor: -10,
+                hsn_code: Some("6109".to_owned()),
+                tax_rate_bps: 1200,
+            }]),
+        };
+        assert!(matches!(
+            validate_plugin_tax_response(neg, "p", 1000, 0, 0, &lines, &discounts),
+            Err(TaxSeamError::PluginFailure(_))
+        ));
+
+        // Component sum != line tax -> PluginFailure.
+        let mismatch = PluginTaxResponse {
+            ok: true,
+            code: None,
+            message: None,
+            provider: Some("p".to_owned()),
+            tax_minor: Some(120),
+            tax_lines: Some(json!([])),
+            lines: Some(vec![PluginTaxOutputLine {
+                tax_minor: 120,
+                cgst_minor: 50,
+                sgst_minor: 50,
+                utgst_minor: 0,
+                igst_minor: 0,
+                hsn_code: Some("6109".to_owned()),
+                tax_rate_bps: 1200,
+            }]),
+        };
+        assert!(matches!(
+            validate_plugin_tax_response(mismatch, "p", 1000, 0, 0, &lines, &discounts),
+            Err(TaxSeamError::PluginFailure(_))
+        ));
+
+        // Order tax_minor != sum of line taxes -> PluginFailure.
+        let order_mismatch = PluginTaxResponse {
+            ok: true,
+            code: None,
+            message: None,
+            provider: Some("p".to_owned()),
+            tax_minor: Some(999),
+            tax_lines: Some(json!([])),
+            lines: Some(vec![PluginTaxOutputLine {
+                tax_minor: 120,
+                cgst_minor: 60,
+                sgst_minor: 60,
+                utgst_minor: 0,
+                igst_minor: 0,
+                hsn_code: Some("6109".to_owned()),
+                tax_rate_bps: 1200,
+            }]),
+        };
+        assert!(matches!(
+            validate_plugin_tax_response(order_mismatch, "p", 1000, 0, 0, &lines, &discounts),
+            Err(TaxSeamError::PluginFailure(_))
+        ));
+
+        // Non-array tax_lines -> PluginFailure.
+        let bad_lines = PluginTaxResponse {
+            ok: true,
+            code: None,
+            message: None,
+            provider: Some("p".to_owned()),
+            tax_minor: Some(120),
+            tax_lines: Some(json!({ "unexpected": true })),
+            lines: Some(vec![PluginTaxOutputLine {
+                tax_minor: 120,
+                cgst_minor: 60,
+                sgst_minor: 60,
+                utgst_minor: 0,
+                igst_minor: 0,
+                hsn_code: Some("6109".to_owned()),
+                tax_rate_bps: 1200,
+            }]),
+        };
+        assert!(matches!(
+            validate_plugin_tax_response(bad_lines, "p", 1000, 0, 0, &lines, &discounts),
+            Err(TaxSeamError::PluginFailure(_))
+        ));
     }
 }

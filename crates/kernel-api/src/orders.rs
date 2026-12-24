@@ -301,10 +301,25 @@ pub struct AuditRecordResponse {
     pub subject: String,
 }
 
+/// Compute the order-level discount in minor units for an optional promotion.
+pub(crate) fn promotion_discount_minor(
+    subtotal_minor: i64,
+    promotion: Option<&PromotionRow>,
+) -> i64 {
+    match promotion {
+        Some(p) if p.kind == "fixed" => p.value.min(subtotal_minor).max(0),
+        Some(p) if p.kind == "percent_bps" => (subtotal_minor.saturating_mul(p.value) / 10_000)
+            .min(subtotal_minor)
+            .max(0),
+        _ => 0,
+    }
+}
+
 /// Discount, tax, tax lines, and total for one order money snapshot.
 ///
 /// Tax stays on the pre-discount subtotal. The discount never exceeds the
 /// subtotal. Total is subtotal plus tax plus shipping minus discount.
+#[allow(dead_code)]
 pub(crate) fn adjusted_totals(
     subtotal_minor: i64,
     tax_bps: i64,
@@ -312,13 +327,7 @@ pub(crate) fn adjusted_totals(
     shipping_minor: i64,
 ) -> (i64, i64, Value, i64) {
     let (tax_minor, tax_lines) = compute_manual_tax_lines(subtotal_minor, tax_bps);
-    let discount_minor = match promotion {
-        Some(p) if p.kind == "fixed" => p.value.min(subtotal_minor).max(0),
-        Some(p) if p.kind == "percent_bps" => (subtotal_minor.saturating_mul(p.value) / 10_000)
-            .min(subtotal_minor)
-            .max(0),
-        _ => 0,
-    };
+    let discount_minor = promotion_discount_minor(subtotal_minor, promotion);
     let total_minor = subtotal_minor
         .saturating_add(tax_minor)
         .saturating_add(shipping_minor)
