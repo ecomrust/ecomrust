@@ -378,6 +378,23 @@ pub trait PluginPort {
         &mut self,
         id: &str,
     ) -> impl Future<Output = Result<bool, PersistError>> + Send;
+
+    /// Loads the stored JSON configuration for one installed plugin.
+    ///
+    /// Returns `Ok(None)` if the plugin does not exist.
+    fn get_plugin_config(
+        &mut self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<serde_json::Value>, PersistError>> + Send;
+
+    /// Replaces the stored JSON configuration for one installed plugin.
+    ///
+    /// Returns `Ok(false)` if the plugin does not exist.
+    fn set_plugin_config(
+        &mut self,
+        id: &str,
+        config: &serde_json::Value,
+    ) -> impl Future<Output = Result<bool, PersistError>> + Send;
 }
 
 /// Durable catalog product row.
