@@ -493,6 +493,7 @@ pub async fn create_order_route(
         shipping_minor: 0,
         shipping_quote_id: None,
         refunded_minor: 0,
+        guest_email: None,
     };
 
     let created = match tx.create_order(&order_row).await {
