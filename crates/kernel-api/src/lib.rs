@@ -30,6 +30,7 @@ mod plugins;
 mod promotions;
 mod session;
 mod store;
+mod tax;
 mod webhooks;
 
 pub use config::{Config, ConfigError};
@@ -205,6 +206,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/plugins/install", post(plugins::install_plugin_route))
         .route("/v1/plugins/swap", post(plugins::swap_plugin_route))
         .route("/v1/plugins/{id}", delete(plugins::remove_plugin_route))
+        .route(
+            "/v1/plugins/{id}/config",
+            get(plugins::get_plugin_config_route).put(plugins::put_plugin_config_route),
+        )
         .merge(openapi::router())
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
         .layer(TimeoutLayer::with_status_code(

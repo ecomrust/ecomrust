@@ -71,6 +71,9 @@ pub struct CreateOrderRequest {
     pub idempotency_key: String,
     /// Optional country-neutral tax rate in basis points (defaults to 1000 = 10%).
     pub tax_bps: Option<i64>,
+    /// Optional two-digit destination state code for tax plugins.
+    #[serde(default)]
+    pub ship_to_state_code: Option<String>,
 }
 
 /// Request payload for `POST /v1/orders/{id}/authorize`.
@@ -444,8 +447,54 @@ pub async fn create_order_route(
 
     let unit_price_minor = product.price_minor;
     let subtotal_minor = unit_price_minor.saturating_mul(req.quantity);
-    let (_discount_minor, tax_minor, tax_lines, total_minor) =
-        adjusted_totals(subtotal_minor, tax_bps, None, 0);
+    let ship_to_state_code = req
+        .ship_to_state_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let origin_state_code = match tx.list_warehouses().await {
+        Ok(warehouses) => warehouses
+            .into_iter()
+            .find(|w| w.id == req.warehouse_id)
+            .and_then(|w| w.state_code),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    let tax_plugin = match crate::tax::find_installed_tax_plugin(&mut tx).await {
+        Ok(plugin) => plugin,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    let tax_input = [crate::tax::TaxInputLine {
+        line_subtotal_minor: subtotal_minor,
+        hsn_code: product.tax_code.clone(),
+        origin_state_code,
+    }];
+    let tax_outcome = match crate::tax::compute_tax(
+        subtotal_minor,
+        tax_bps,
+        0,
+        0,
+        ship_to_state_code.as_deref(),
+        &tax_input,
+        tax_plugin.as_ref(),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return err.into_response();
+        }
+    };
+    let tax_minor = tax_outcome.tax_minor;
+    let tax_lines = tax_outcome.tax_lines;
+    let total_minor = tax_outcome.total_minor;
 
     let reservation_id = Uuid::now_v7();
     let res_row = StockReservationRow {
@@ -501,6 +550,8 @@ pub async fn create_order_route(
         shipping_quote_id: None,
         refunded_minor: 0,
         guest_email: None,
+        ship_to_state_code,
+        tax_provider: tax_outcome.tax_provider,
     };
 
     let created = match tx.create_order(&order_row).await {
@@ -564,6 +615,11 @@ pub async fn create_order_route(
     };
 
     // The compatibility path writes exactly one line that matches the order scalars and reservation.
+    let snap = tax_outcome
+        .line_snapshots
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     let line = OrderLineRow {
         id: Uuid::now_v7(),
         order_id: created.id,
@@ -577,6 +633,15 @@ pub async fn create_order_route(
         fulfillment_state: "open".to_owned(),
         fulfillment_ref: None,
         fulfilled_at: None,
+        discount_minor: snap.discount_minor,
+        tax_minor: snap.tax_minor,
+        cgst_minor: snap.cgst_minor,
+        sgst_minor: snap.sgst_minor,
+        utgst_minor: snap.utgst_minor,
+        igst_minor: snap.igst_minor,
+        hsn_code: snap.hsn_code,
+        tax_rate_bps: snap.tax_rate_bps,
+        tax_provider: snap.tax_provider,
     };
     if let Err(e) = tx.insert_order_line(&line).await {
         let _ = tx.rollback().await;
@@ -1471,15 +1536,15 @@ pub async fn return_line_route(
         },
         None => None,
     };
-    let refund_minor = match req.refund_minor {
+    let explicit_refund = match req.refund_minor {
         Some(amount) if amount < 1 => {
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "refund_minor must be greater than 0",
             );
         }
-        Some(amount) => amount,
-        None => 0,
+        Some(amount) => Some(amount),
+        None => None,
     };
 
     let mut tx = match state.store().begin().await {
@@ -1532,8 +1597,10 @@ pub async fn return_line_route(
                 let _ = tx.rollback().await;
                 return r;
             }
+            let expected_refund =
+                crate::tax::compute_return_refund_minor(stored_line, explicit_refund);
             let same_payload = stored.line_id == req.line_id
-                && stored.refund_minor == refund_minor
+                && stored.refund_minor == expected_refund
                 && stored.return_ref == return_ref;
             if !same_payload {
                 let _ = tx.rollback().await;
@@ -1565,6 +1632,7 @@ pub async fn return_line_route(
             "line is not on this order",
         );
     };
+    let refund_minor = crate::tax::compute_return_refund_minor(line, explicit_refund);
     if let Err(r) =
         authorize_fulfillment_warehouses(&state, actor_id, current.vendor_id, &[line.warehouse_id])
             .await

@@ -131,6 +131,7 @@ async fn openapi_spec() -> Json<Value> {
     });
     if let Some(paths) = doc["paths"].as_object_mut() {
         for extra in [
+            plugin_config_paths(),
             product_media_paths(),
             store_paths(),
             guest_checkout_paths(),
@@ -205,6 +206,15 @@ fn promotion_paths() -> Value {
 
 /// Product media paths. Built apart from the main document so the `json!` macro
 /// stays within its recursion limit.
+fn plugin_config_paths() -> Value {
+    json!({
+        "/v1/plugins/{id}/config": {
+            "get": { "summary": "Read stored configuration for an installed ABI v2 plugin" },
+            "put": { "summary": "Validate via plugin and store configuration for an installed ABI v2 plugin" }
+        }
+    })
+}
+
 fn product_media_paths() -> Value {
     json!({
             "/v1/products/{id}/media": {

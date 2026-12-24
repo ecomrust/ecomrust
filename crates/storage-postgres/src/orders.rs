@@ -26,14 +26,15 @@ const ORDER_COLUMNS: &str = "id, vendor_id, warehouse_id, product_id, quantity, 
      payment_ref, fulfillment_ref, idempotency_key, \
      authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key, \
      tax_bps, place_idempotency_key, promotion_id, discount_minor, shipping_minor, \
-     shipping_quote_id, refunded_minor, guest_email";
+     shipping_quote_id, refunded_minor, guest_email, ship_to_state_code, tax_provider";
 
 const RETURN_COLUMNS: &str = "id, order_id, line_id, return_ref, refund_minor, idempotency_key";
 
 /// Shared order line projection.
 const LINE_COLUMNS: &str = "id, order_id, product_id, variant_id, warehouse_id, quantity, \
      unit_price_minor, line_subtotal_minor, reservation_id, fulfillment_state, \
-     fulfillment_ref, fulfilled_at";
+     fulfillment_ref, fulfilled_at, discount_minor, tax_minor, cgst_minor, sgst_minor, \
+     utgst_minor, igst_minor, hsn_code, tax_rate_bps, tax_provider";
 
 fn map_order(r: &sqlx::postgres::PgRow) -> OrderRow {
     OrderRow {
@@ -63,6 +64,8 @@ fn map_order(r: &sqlx::postgres::PgRow) -> OrderRow {
         shipping_quote_id: r.get("shipping_quote_id"),
         refunded_minor: r.get("refunded_minor"),
         guest_email: r.get("guest_email"),
+        ship_to_state_code: r.get("ship_to_state_code"),
+        tax_provider: r.get("tax_provider"),
     }
 }
 
@@ -91,6 +94,15 @@ fn map_line(r: &sqlx::postgres::PgRow) -> OrderLineRow {
         fulfillment_state: r.get("fulfillment_state"),
         fulfillment_ref: r.get("fulfillment_ref"),
         fulfilled_at: r.get("fulfilled_at"),
+        discount_minor: r.get("discount_minor"),
+        tax_minor: r.get("tax_minor"),
+        cgst_minor: r.get("cgst_minor"),
+        sgst_minor: r.get("sgst_minor"),
+        utgst_minor: r.get("utgst_minor"),
+        igst_minor: r.get("igst_minor"),
+        hsn_code: r.get("hsn_code"),
+        tax_rate_bps: r.get("tax_rate_bps"),
+        tax_provider: r.get("tax_provider"),
     }
 }
 
@@ -113,9 +125,9 @@ impl OrderOutboxPort for PgTx {
                     payment_ref, fulfillment_ref, idempotency_key, \
                     authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key, \
                     tax_bps, place_idempotency_key, promotion_id, discount_minor, shipping_minor, \
-                    shipping_quote_id, refunded_minor, guest_email) \
+                    shipping_quote_id, refunded_minor, guest_email, ship_to_state_code, tax_provider) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-                     $18, $19, $20, $21, $22, $23, $24, $25, $26) \
+                     $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28) \
              RETURNING {ORDER_COLUMNS}"
         );
         let inserted = sqlx::query(sqlx::AssertSqlSafe(insert_sql))
@@ -145,6 +157,8 @@ impl OrderOutboxPort for PgTx {
             .bind(row.shipping_quote_id)
             .bind(row.refunded_minor)
             .bind(&row.guest_email)
+            .bind(&row.ship_to_state_code)
+            .bind(&row.tax_provider)
             .fetch_one(&mut **tx)
             .await
             .map_err(crate::error_map::map_sqlx)?;
@@ -286,8 +300,11 @@ impl OrderOutboxPort for PgTx {
         sqlx::query(
             "INSERT INTO order_lines (id, order_id, product_id, variant_id, warehouse_id, \
                     quantity, unit_price_minor, line_subtotal_minor, reservation_id, \
-                    fulfillment_state, fulfillment_ref, fulfilled_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                    fulfillment_state, fulfillment_ref, fulfilled_at, discount_minor, tax_minor, \
+                    cgst_minor, sgst_minor, utgst_minor, igst_minor, hsn_code, tax_rate_bps, \
+                    tax_provider) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+                     $17, $18, $19, $20, $21)",
         )
         .bind(line.id)
         .bind(line.order_id)
@@ -301,6 +318,15 @@ impl OrderOutboxPort for PgTx {
         .bind(&line.fulfillment_state)
         .bind(&line.fulfillment_ref)
         .bind(line.fulfilled_at)
+        .bind(line.discount_minor)
+        .bind(line.tax_minor)
+        .bind(line.cgst_minor)
+        .bind(line.sgst_minor)
+        .bind(line.utgst_minor)
+        .bind(line.igst_minor)
+        .bind(&line.hsn_code)
+        .bind(line.tax_rate_bps)
+        .bind(&line.tax_provider)
         .execute(&mut **tx)
         .await
         .map_err(crate::error_map::map_sqlx)?;
@@ -336,8 +362,11 @@ impl OrderOutboxPort for PgTx {
             sqlx::query(
                 "INSERT INTO order_lines (id, order_id, product_id, variant_id, warehouse_id, \
                         quantity, unit_price_minor, line_subtotal_minor, reservation_id, \
-                        fulfillment_state, fulfillment_ref, fulfilled_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                        fulfillment_state, fulfillment_ref, fulfilled_at, discount_minor, \
+                        tax_minor, cgst_minor, sgst_minor, utgst_minor, igst_minor, hsn_code, \
+                        tax_rate_bps, tax_provider) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
+                         $16, $17, $18, $19, $20, $21)",
             )
             .bind(line.id)
             .bind(order_id)
@@ -351,6 +380,15 @@ impl OrderOutboxPort for PgTx {
             .bind(&line.fulfillment_state)
             .bind(&line.fulfillment_ref)
             .bind(line.fulfilled_at)
+            .bind(line.discount_minor)
+            .bind(line.tax_minor)
+            .bind(line.cgst_minor)
+            .bind(line.sgst_minor)
+            .bind(line.utgst_minor)
+            .bind(line.igst_minor)
+            .bind(&line.hsn_code)
+            .bind(line.tax_rate_bps)
+            .bind(&line.tax_provider)
             .execute(&mut **tx)
             .await
             .map_err(crate::error_map::map_sqlx)?;

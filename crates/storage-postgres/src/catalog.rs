@@ -14,8 +14,8 @@ impl CatalogInventoryPort for PgTx {
     async fn create_product(&mut self, row: &ProductRow) -> Result<(), PersistError> {
         let tx = self.tx_mut()?;
         sqlx::query(
-            "INSERT INTO products (id, vendor_id, sku, title, currency, price_minor, active) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO products (id, vendor_id, sku, title, currency, price_minor, active, tax_code) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(row.id)
         .bind(row.vendor_id)
@@ -24,6 +24,7 @@ impl CatalogInventoryPort for PgTx {
         .bind(&row.currency)
         .bind(row.price_minor)
         .bind(row.active)
+        .bind(&row.tax_code)
         .execute(&mut **tx)
         .await
         .map_err(map_sqlx)?;
@@ -33,7 +34,7 @@ impl CatalogInventoryPort for PgTx {
     async fn list_products(&mut self) -> Result<Vec<ProductRow>, PersistError> {
         let tx = self.tx_mut()?;
         let rows = sqlx::query(
-            "SELECT id, vendor_id, sku, title, currency, price_minor, active \
+            "SELECT id, vendor_id, sku, title, currency, price_minor, active, tax_code \
              FROM products ORDER BY sku ASC",
         )
         .fetch_all(&mut **tx)
@@ -48,7 +49,7 @@ impl CatalogInventoryPort for PgTx {
     ) -> Result<Vec<ProductRow>, PersistError> {
         let tx = self.tx_mut()?;
         let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
-            "SELECT p.id, p.vendor_id, p.sku, p.title, p.currency, p.price_minor, p.active \
+            "SELECT p.id, p.vendor_id, p.sku, p.title, p.currency, p.price_minor, p.active, p.tax_code \
              FROM products p \
              LEFT JOIN LATERAL ( \
                  SELECT \
@@ -138,7 +139,7 @@ impl CatalogInventoryPort for PgTx {
     async fn find_product(&mut self, id: Uuid) -> Result<Option<ProductRow>, PersistError> {
         let tx = self.tx_mut()?;
         let row = sqlx::query(
-            "SELECT id, vendor_id, sku, title, currency, price_minor, active \
+            "SELECT id, vendor_id, sku, title, currency, price_minor, active, tax_code \
              FROM products WHERE id = $1",
         )
         .bind(id)
@@ -295,12 +296,13 @@ impl CatalogInventoryPort for PgTx {
     async fn create_warehouse(&mut self, row: &WarehouseRow) -> Result<(), PersistError> {
         let tx = self.tx_mut()?;
         sqlx::query(
-            "INSERT INTO catalog_warehouses (id, vendor_id, code, name) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO catalog_warehouses (id, vendor_id, code, name, state_code) VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(row.id)
         .bind(row.vendor_id)
         .bind(&row.code)
         .bind(&row.name)
+        .bind(&row.state_code)
         .execute(&mut **tx)
         .await
         .map_err(map_sqlx)?;
@@ -321,7 +323,7 @@ impl CatalogInventoryPort for PgTx {
     async fn list_warehouses(&mut self) -> Result<Vec<WarehouseRow>, PersistError> {
         let tx = self.tx_mut()?;
         let rows = sqlx::query(
-            "SELECT id, vendor_id, code, name FROM catalog_warehouses ORDER BY code ASC",
+            "SELECT id, vendor_id, code, name, state_code FROM catalog_warehouses ORDER BY code ASC",
         )
         .fetch_all(&mut **tx)
         .await
@@ -560,6 +562,7 @@ fn decode_product(row: &sqlx::postgres::PgRow) -> ProductRow {
         currency: row.get("currency"),
         price_minor: row.get("price_minor"),
         active: row.get("active"),
+        tax_code: row.get("tax_code"),
     }
 }
 
@@ -594,6 +597,7 @@ fn decode_warehouse(row: &sqlx::postgres::PgRow) -> WarehouseRow {
         vendor_id: row.get("vendor_id"),
         code: row.get("code"),
         name: row.get("name"),
+        state_code: row.get("state_code"),
     }
 }
 

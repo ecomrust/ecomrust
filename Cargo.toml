@@ -9,6 +9,17 @@ members = [
     "crates/auth-email",
     "crates/plugin-host",
     "crates/ecomrust-cli",
+    "plugins/gst-india",
+]
+default-members = [
+    "crates/kernel",
+    "crates/kernel-api",
+    "crates/storage-contract",
+    "crates/storage-postgres",
+    "crates/observability",
+    "crates/auth-email",
+    "crates/plugin-host",
+    "crates/ecomrust-cli",
 ]
 
 [workspace.package]
