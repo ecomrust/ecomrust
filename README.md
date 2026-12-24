@@ -42,6 +42,23 @@ Shoppers place a guest order with `POST /v1/store/checkout`, needing no staff se
 
 Shoppers read a placed guest order with `GET /v1/store/orders/{id}` and the matching shopper email in the `x-ecom-guest-email` header (no staff session). Missing, mismatched, staff, or unknown reads return 404. Staff order reads (`GET /v1/orders` and `GET /v1/orders/{id}`) include `guest_email` on guest orders and still require a staff session.
 
+## Tax plugins and India GST
+
+When no `tax` plugin is installed, the kernel uses its built-in manual fallback (`tax_minor = subtotal * tax_bps / 10_000`) and stores zeroed per-line snapshots.
+
+Headquarters can install at most one ABI v2 `tax` plugin (`POST /v1/plugins/install` or `POST /v1/plugins/swap`) with zero capabilities and zero host imports, and configure it via `GET`/`PUT /v1/plugins/{id}/config` (or `ecomrust plugin config get|set`). The plugin's `ecomrust_validate_config` export validates the JSON document inside the Wasmtime sandbox before persistence, and only a SHA-256 digest is recorded in the audit log.
+
+When a `tax` plugin is active, order discounts are allocated across lines using largest-remainder integer arithmetic before tax is computed via `ecomrust_calculate_tax`. Per-line tax snapshots (`discount_minor`, `tax_minor`, `cgst_minor`, `sgst_minor`, `utgst_minor`, `igst_minor`, `hsn_code`, `tax_rate_bps`, `tax_provider`) are persisted on `order_lines`, and returns default their refund from the stored snapshot without re-invoking the plugin. Validation failures from the plugin return `422` and runtime failures return `502`, rolling back stock reservations atomically.
+
+An example zero-capability India GST plugin lives in `plugins/gst-india/` (excluded from `default-members`):
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo build -p gst-india --target wasm32-unknown-unknown --release
+```
+
+It ships no built-in tax rates; operators supply `hsn_rates` (basis points) and `union_territories_without_legislature` (two-digit state codes) through `/v1/plugins/ecomrust.tax.india-gst/config`. Warehouses carry an optional `state_code`, products carry an optional `tax_code` (HSN/SAC), and checkout/order requests accept an optional `ship_to_state_code`.
+
 ```
 assets/brand/ecomrust-svg-black-logo.svg
 ```
