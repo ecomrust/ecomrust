@@ -677,6 +677,8 @@ pub struct OrderRow {
     pub shipping_quote_id: Option<Uuid>,
     /// Sum of recorded refunds in minor currency units. Sale totals stay unchanged.
     pub refunded_minor: i64,
+    /// Normalized shopper email for guest checkouts (`None` for staff-created orders).
+    pub guest_email: Option<String>,
 }
 
 /// Persisted return of one order line.

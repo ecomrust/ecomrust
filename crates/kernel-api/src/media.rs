@@ -103,16 +103,16 @@ enum Upload {
     },
 }
 
-fn problem(status: StatusCode, message: &str) -> Response {
+pub(crate) fn problem(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-fn io_failure(err: std::io::Error) -> Response {
+pub(crate) fn io_failure(err: std::io::Error) -> Response {
     tracing::error!(error = %err, "product media file operation failed");
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
-fn media_root(state: &AppState) -> Result<&Path, Response> {
+pub(crate) fn media_root(state: &AppState) -> Result<&Path, Response> {
     state.media_dir().ok_or_else(|| {
         problem(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -121,11 +121,64 @@ fn media_root(state: &AppState) -> Result<&Path, Response> {
     })
 }
 
+/// Opens stored media only when the path is a regular file inside `root`.
+///
+/// A symlink, a non-file, or a resolved path outside the media directory returns
+/// 500. A missing file returns the same 404 problem as a missing download.
+pub(crate) async fn open_contained_media(
+    root: &Path,
+    relative: &Path,
+) -> Result<tokio::fs::File, Response> {
+    let joined = root.join(relative);
+    let meta = match tokio::fs::symlink_metadata(&joined).await {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::error!("stored media bytes are missing");
+            return Err(problem(
+                StatusCode::NOT_FOUND,
+                "media bytes are not available",
+            ));
+        }
+        Err(err) => return Err(io_failure(err)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        tracing::error!("stored media path is not a regular file inside the media directory");
+        return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    let root_canon = tokio::fs::canonicalize(root).await.map_err(io_failure)?;
+    let file_canon = match tokio::fs::canonicalize(&joined).await {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::error!("stored media bytes are missing");
+            return Err(problem(
+                StatusCode::NOT_FOUND,
+                "media bytes are not available",
+            ));
+        }
+        Err(err) => return Err(io_failure(err)),
+    };
+    if !file_canon.starts_with(&root_canon) {
+        tracing::error!("stored media path resolves outside the media directory");
+        return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    match tokio::fs::File::open(&file_canon).await {
+        Ok(file) => Ok(file),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::error!("stored media bytes are missing");
+            Err(problem(
+                StatusCode::NOT_FOUND,
+                "media bytes are not available",
+            ))
+        }
+        Err(err) => Err(io_failure(err)),
+    }
+}
+
 /// Returns `key` as a relative path made only of normal components.
 ///
 /// Empty, absolute, `.`, and `..` segments are rejected, so the resolved path
 /// stays inside the media directory.
-fn safe_relative_path(key: &str) -> Option<PathBuf> {
+pub(crate) fn safe_relative_path(key: &str) -> Option<PathBuf> {
     let path = Path::new(key);
     let ok = !key.trim().is_empty()
         && !path.is_absolute()
@@ -649,13 +702,9 @@ pub(crate) async fn get_media_content_route(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
-    let mut file = match tokio::fs::File::open(root.join(relative)).await {
+    let mut file = match open_contained_media(root, &relative).await {
         Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            tracing::error!(media_id = %media_id, "stored media bytes are missing");
-            return problem(StatusCode::NOT_FOUND, "media bytes are not available");
-        }
-        Err(err) => return io_failure(err),
+        Err(response) => return response,
     };
     let mut bytes = Vec::new();
     if let Err(err) = file.read_to_end(&mut bytes).await {

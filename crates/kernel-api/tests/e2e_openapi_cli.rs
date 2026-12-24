@@ -44,6 +44,12 @@ async fn openapi_spec_is_valid_3_1_and_lists_all_mounted_paths() {
         "/v1/products/{id}/media",
         "/v1/products/{id}/media/{media_id}",
         "/v1/products/{id}/media/{media_id}/content",
+        "/v1/store/products",
+        "/v1/store/products/{id}",
+        "/v1/store/products/{id}/media",
+        "/v1/store/products/{id}/media/{media_id}/content",
+        "/v1/store/checkout",
+        "/v1/store/orders/{id}",
         "/v1/catalog/warehouses",
         "/v1/inventory/{warehouse_id}/{product_id}",
         "/v1/reservations",
@@ -84,6 +90,11 @@ async fn openapi_spec_is_valid_3_1_and_lists_all_mounted_paths() {
         );
     }
 
+    assert!(
+        !doc["paths"]["/v1/store/products/{id}/media/{media_id}"].is_object(),
+        "OpenAPI spec must not document a public single-media metadata route"
+    );
+
     let fulfill_summary = doc["paths"]["/v1/orders/{id}/fulfill"]["post"]["summary"]
         .as_str()
         .expect("published compatibility fulfill summary");
@@ -109,5 +120,33 @@ async fn openapi_spec_is_valid_3_1_and_lists_all_mounted_paths() {
     assert!(
         webhook_summary.contains("signing secret once"),
         "published webhook summary must say the secret is returned once: {webhook_summary}"
+    );
+    let checkout_summary = doc["paths"]["/v1/store/checkout"]["post"]["summary"]
+        .as_str()
+        .expect("published guest checkout summary");
+    assert!(
+        checkout_summary.contains("no staff session"),
+        "guest checkout summary must say no staff session: {checkout_summary}"
+    );
+    let confirm_summary = doc["paths"]["/v1/store/orders/{id}"]["get"]["summary"]
+        .as_str()
+        .expect("published guest confirmation summary");
+    assert!(
+        confirm_summary.contains("no staff session"),
+        "guest confirmation summary must say no staff session: {confirm_summary}"
+    );
+    let list_orders_summary = doc["paths"]["/v1/orders"]["get"]["summary"]
+        .as_str()
+        .expect("published staff list orders summary");
+    assert!(
+        list_orders_summary.contains("guest_email"),
+        "staff list orders summary must mention guest_email: {list_orders_summary}"
+    );
+    let get_order_summary = doc["paths"]["/v1/orders/{id}"]["get"]["summary"]
+        .as_str()
+        .expect("published staff get order summary");
+    assert!(
+        get_order_summary.contains("guest_email"),
+        "staff get order summary must mention guest_email: {get_order_summary}"
     );
 }

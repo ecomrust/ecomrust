@@ -26,7 +26,7 @@ const ORDER_COLUMNS: &str = "id, vendor_id, warehouse_id, product_id, quantity, 
      payment_ref, fulfillment_ref, idempotency_key, \
      authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key, \
      tax_bps, place_idempotency_key, promotion_id, discount_minor, shipping_minor, \
-     shipping_quote_id, refunded_minor";
+     shipping_quote_id, refunded_minor, guest_email";
 
 const RETURN_COLUMNS: &str = "id, order_id, line_id, return_ref, refund_minor, idempotency_key";
 
@@ -62,6 +62,7 @@ fn map_order(r: &sqlx::postgres::PgRow) -> OrderRow {
         shipping_minor: r.get("shipping_minor"),
         shipping_quote_id: r.get("shipping_quote_id"),
         refunded_minor: r.get("refunded_minor"),
+        guest_email: r.get("guest_email"),
     }
 }
 
@@ -112,9 +113,9 @@ impl OrderOutboxPort for PgTx {
                     payment_ref, fulfillment_ref, idempotency_key, \
                     authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key, \
                     tax_bps, place_idempotency_key, promotion_id, discount_minor, shipping_minor, \
-                    shipping_quote_id, refunded_minor) \
+                    shipping_quote_id, refunded_minor, guest_email) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
-                     $18, $19, $20, $21, $22, $23, $24, $25) \
+                     $18, $19, $20, $21, $22, $23, $24, $25, $26) \
              RETURNING {ORDER_COLUMNS}"
         );
         let inserted = sqlx::query(sqlx::AssertSqlSafe(insert_sql))
@@ -143,6 +144,7 @@ impl OrderOutboxPort for PgTx {
             .bind(row.shipping_minor)
             .bind(row.shipping_quote_id)
             .bind(row.refunded_minor)
+            .bind(&row.guest_email)
             .fetch_one(&mut **tx)
             .await
             .map_err(crate::error_map::map_sqlx)?;

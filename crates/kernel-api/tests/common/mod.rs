@@ -155,7 +155,7 @@ impl Drop for SchemaGuard {
 
 use axum::body::Body;
 use axum::http::Request;
-use http::header::{CONTENT_TYPE, COOKIE, SET_COOKIE};
+use http::header::{CONTENT_TYPE, COOKIE, SET_COOKIE, X_CONTENT_TYPE_OPTIONS};
 use kernel_api::{AppState, router};
 use storage_postgres::PgStore;
 use tower::ServiceExt;
@@ -168,6 +168,17 @@ pub struct Call {
     pub body: Vec<u8>,
     /// First `Set-Cookie` header, when the response sent one.
     pub set_cookie: Option<String>,
+    /// Response `Content-Type`, when the response sent one.
+    pub content_type: Option<String>,
+    /// Response `X-Content-Type-Options`, when the response sent one.
+    pub content_type_options: Option<String>,
+}
+
+fn response_header(headers: &http::HeaderMap, name: http::header::HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
 }
 
 /// Operator token used by headquarters bootstrap tests.
@@ -181,7 +192,29 @@ pub async fn oneshot(
     cookie: Option<&str>,
     json_body: Option<&str>,
 ) -> Call {
-    oneshot_with_bootstrap(store, method, uri, cookie, json_body, None, false).await
+    oneshot_with_headers(store, method, uri, cookie, None, json_body, None, false).await
+}
+
+/// Sends one request with an optional `x-ecom-guest-email` header and optional cookie.
+pub async fn oneshot_with_guest_email(
+    store: &PgStore,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    guest_email: Option<&str>,
+    json_body: Option<&str>,
+) -> Call {
+    oneshot_with_headers(
+        store,
+        method,
+        uri,
+        cookie,
+        guest_email,
+        json_body,
+        None,
+        false,
+    )
+    .await
 }
 
 /// Sends one request against an AppState that has the operator bootstrap token.
@@ -194,7 +227,7 @@ pub async fn oneshot_bootstrap_ready(
     cookie: Option<&str>,
     json_body: Option<&str>,
 ) -> Call {
-    oneshot_with_bootstrap(store, method, uri, cookie, json_body, None, true).await
+    oneshot_with_headers(store, method, uri, cookie, None, json_body, None, true).await
 }
 
 /// Sends one bootstrap request with `X-Ecom-Bootstrap` set to [`BOOTSTRAP_TOKEN`].
@@ -215,14 +248,16 @@ pub async fn oneshot_bootstrap_with(
     json_body: Option<&str>,
     token: &str,
 ) -> Call {
-    oneshot_with_bootstrap(store, method, uri, None, json_body, Some(token), true).await
+    oneshot_with_headers(store, method, uri, None, None, json_body, Some(token), true).await
 }
 
-async fn oneshot_with_bootstrap(
+#[allow(clippy::too_many_arguments)]
+async fn oneshot_with_headers(
     store: &PgStore,
     method: &str,
     uri: &str,
     cookie: Option<&str>,
+    guest_email: Option<&str>,
     json_body: Option<&str>,
     bootstrap: Option<&str>,
     install_expected: bool,
@@ -236,6 +271,9 @@ async fn oneshot_with_bootstrap(
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(raw) = cookie {
         builder = builder.header(COOKIE, raw);
+    }
+    if let Some(email) = guest_email {
+        builder = builder.header("x-ecom-guest-email", email);
     }
     if let Some(token) = bootstrap {
         builder = builder.header("x-ecom-bootstrap", token);
@@ -260,6 +298,8 @@ async fn oneshot_with_bootstrap(
         .get(SET_COOKIE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let content_type = response_header(response.headers(), CONTENT_TYPE);
+    let content_type_options = response_header(response.headers(), X_CONTENT_TYPE_OPTIONS);
     let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
         .unwrap_or_else(|e| panic!("body {method} {uri}: {e}"));
@@ -267,6 +307,8 @@ async fn oneshot_with_bootstrap(
         status,
         body: bytes.to_vec(),
         set_cookie,
+        content_type,
+        content_type_options,
     }
 }
 
@@ -346,6 +388,8 @@ pub async fn oneshot_raw(
         .get(SET_COOKIE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let content_type = response_header(response.headers(), CONTENT_TYPE);
+    let content_type_options = response_header(response.headers(), X_CONTENT_TYPE_OPTIONS);
     let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
         .await
         .unwrap_or_else(|e| panic!("body {method} {uri}: {e}"));
@@ -353,5 +397,7 @@ pub async fn oneshot_raw(
         status,
         body: bytes.to_vec(),
         set_cookie,
+        content_type,
+        content_type_options,
     }
 }

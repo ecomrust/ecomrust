@@ -251,6 +251,10 @@ async fn replay_draft(state: &AppState, actor_id: Uuid, key: &str) -> Response {
             return internal(e);
         }
     };
+    if existing.guest_email.is_some() {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::CONFLICT, "idempotency key is already in use");
+    }
     if let Err(r) = authorize_user(
         state,
         actor_id,
@@ -316,6 +320,10 @@ pub async fn create_draft_route(
 
     match tx.find_order_by_idempotency_key(key).await {
         Ok(Some(existing)) => {
+            if existing.guest_email.is_some() {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::CONFLICT, "idempotency key is already in use");
+            }
             if let Err(r) = authorize_user(
                 &state,
                 actor_id,
@@ -375,6 +383,7 @@ pub async fn create_draft_route(
         shipping_minor: 0,
         shipping_quote_id: None,
         refunded_minor: 0,
+        guest_email: None,
     };
     let created = match tx.create_order(&row).await {
         Ok(existing) if existing.id != row.id => {
