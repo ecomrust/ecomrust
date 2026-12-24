@@ -36,7 +36,7 @@ Shoppers read the public catalog with no staff session. The four reads are `GET 
 
 A public product includes `id`, `vendor_id`, `title`, `currency`, `price_minor`, and `variants`. A public variant includes `id`, `size`, `color`, and `price_minor`. Variant `price_minor` is the effective price. A public media item includes `id`, `product_id`, `content_type`, `byte_size`, and `created_at`.
 
-An inactive or missing product returns 404. A media download returns stored bytes only when the file is a regular file inside the media directory. Staff `/v1/products` routes still require a session. The public catalog has no pagination and no vendor filter.
+An inactive or missing product returns 404. A media download returns stored bytes only when the file is a regular file inside the media directory. Staff `/v1/products` routes still require a session. `GET /v1/store/products` supports optional `q` (case-insensitive search over product title and active variant size/color, never SKU), `currency`, `min_price`, `max_price` (minor units), `sort` (`title`, `price_asc`, `price_desc`), `limit` (`1..=100`), and `offset` (`>= 0`) query parameters, returning 400 on invalid inputs.
 
 Shoppers place a guest order with `POST /v1/store/checkout`, needing no staff session. The JSON body sends `email`, `idempotency_key`, and `lines` (`product_id`, `quantity`, optional `variant_id`), and never a `warehouse_id`: the kernel chooses a covering warehouse owned by the cart's vendor. Mixed-vendor or mixed-currency carts are rejected with 422. A new checkout returns 201 with one pending order and every line reserved atomically; repeating the same `idempotency_key` and email returns 200 with the original order without reserving stock again.
 

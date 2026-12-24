@@ -14,9 +14,9 @@ pub use port::{
     ActorScope, AuditEvent, AuditRecordRow, CatalogInventoryPort, DraftOrderUpdate, IdentityPort,
     InstalledPluginRow, InventoryLevelRow, OrderLineRow, OrderOutboxPort, OrderReturnRow, OrderRow,
     OrderTransition, OutboxEventRow, PluginPort, ProductMediaRow, ProductRow, ProductVariantRow,
-    PromotionRow, PromotionShippingPort, ReserveOutcome, ShippingQuoteRow, ShippingRateRow,
-    StaffUser, StockReservationRow, StoragePort, StorageTx, UserStatus, WarehouseRow,
-    WebhookDeliveryRow, WebhookEndpointRow,
+    PromotionRow, PromotionShippingPort, PublicProductQuery, PublicProductSort, ReserveOutcome,
+    ShippingQuoteRow, ShippingRateRow, StaffUser, StockReservationRow, StoragePort, StorageTx,
+    UserStatus, WarehouseRow, WebhookDeliveryRow, WebhookEndpointRow,
 };
 
 use tracing as _;

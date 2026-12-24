@@ -493,6 +493,37 @@ pub enum ReserveOutcome {
     InsufficientStock,
 }
 
+/// Sort order for unauthenticated public catalog searches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PublicProductSort {
+    /// Alphabetical by title ascending, tie-broken by product id ascending.
+    #[default]
+    Title,
+    /// Lowest effective option price ascending, tie-broken by title and id.
+    PriceAsc,
+    /// Highest effective option price descending, tie-broken by title and id.
+    PriceDesc,
+}
+
+/// Filter, sort, and pagination parameters for public catalog listing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PublicProductQuery {
+    /// Optional case-insensitive substring matched against title or active variant size/color.
+    pub q: Option<String>,
+    /// Optional 3-letter uppercase ISO currency code.
+    pub currency: Option<String>,
+    /// Optional inclusive minimum effective option price in minor units.
+    pub min_price: Option<i64>,
+    /// Optional inclusive maximum effective option price in minor units.
+    pub max_price: Option<i64>,
+    /// Deterministic sort order for matching products.
+    pub sort: PublicProductSort,
+    /// Optional maximum number of products to return.
+    pub limit: Option<i64>,
+    /// Number of matching products to skip before returning results.
+    pub offset: i64,
+}
+
 /// Transactional catalog, warehouse, and inventory reservation port.
 pub trait CatalogInventoryPort {
     /// Inserts a new product.
@@ -504,6 +535,12 @@ pub trait CatalogInventoryPort {
     /// Lists all products ordered by SKU.
     fn list_products(
         &mut self,
+    ) -> impl Future<Output = Result<Vec<ProductRow>, PersistError>> + Send;
+
+    /// Searches active public products with optional keyword, currency, price, sort, and page bounds.
+    fn search_public_products(
+        &mut self,
+        query: &PublicProductQuery,
     ) -> impl Future<Output = Result<Vec<ProductRow>, PersistError>> + Send;
 
     /// Finds one product by id.
