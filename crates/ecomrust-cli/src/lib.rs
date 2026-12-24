@@ -160,6 +160,30 @@ pub enum PluginAction {
         /// Installed plugin identifier.
         id: String,
     },
+    /// Read or replace an installed plugin's configuration (`/v1/plugins/{id}/config`).
+    Config {
+        /// Config operation to run.
+        #[command(subcommand)]
+        action: PluginConfigAction,
+    },
+}
+
+/// Plugin configuration subcommands.
+#[derive(Debug, Subcommand)]
+pub enum PluginConfigAction {
+    /// Read the stored configuration (`GET /v1/plugins/{id}/config`).
+    Get {
+        /// Installed plugin identifier.
+        id: String,
+    },
+    /// Validate and store a configuration document (`PUT /v1/plugins/{id}/config`).
+    Set {
+        /// Installed plugin identifier.
+        id: String,
+        /// Path to a JSON file holding the configuration document.
+        #[arg(long)]
+        file: PathBuf,
+    },
 }
 
 /// Raw HTTP/1.1 response from the kernel API.
@@ -648,11 +672,8 @@ pub async fn run(cli: Cli) -> Result<String> {
                 consent,
             } => {
                 let (manifest_val, wasm_b64) = read_plugin_files(manifest, wasm).await?;
-                let consent_granted = if consent.is_empty() {
-                    None
-                } else {
-                    Some(consent)
-                };
+                // Always send the consent list so an empty list means "no consent".
+                let consent_granted = Some(consent);
                 let payload = json!({
                     "manifest": manifest_val,
                     "artifact_base64": wasm_b64,
@@ -675,11 +696,8 @@ pub async fn run(cli: Cli) -> Result<String> {
                 consent,
             } => {
                 let (manifest_val, wasm_b64) = read_plugin_files(manifest, wasm).await?;
-                let consent_granted = if consent.is_empty() {
-                    None
-                } else {
-                    Some(consent)
-                };
+                // Always send the consent list so an empty list means "no consent".
+                let consent_granted = Some(consent);
                 let payload = json!({
                     "replace_id": replace,
                     "manifest": manifest_val,
@@ -700,6 +718,22 @@ pub async fn run(cli: Cli) -> Result<String> {
                 let path = format!("/v1/plugins/{id}");
                 send_http(&cli.addr, "DELETE", &path, cookie.as_deref(), None).await?
             }
+            PluginAction::Config { action } => match action {
+                PluginConfigAction::Get { id } => {
+                    let path = format!("/v1/plugins/{id}/config");
+                    send_http(&cli.addr, "GET", &path, cookie.as_deref(), None).await?
+                }
+                PluginConfigAction::Set { id, file } => {
+                    let text = tokio::fs::read_to_string(file)
+                        .await
+                        .with_context(|| format!("failed to read config {}", file.display()))?;
+                    let config: Value = serde_json::from_str(&text)
+                        .with_context(|| format!("config {} is not JSON", file.display()))?;
+                    let payload = json!({ "config": config }).to_string();
+                    let path = format!("/v1/plugins/{id}/config");
+                    send_http(&cli.addr, "PUT", &path, cookie.as_deref(), Some(&payload)).await?
+                }
+            },
         },
         Command::Migrate { .. }
         | Command::Seed { .. }
@@ -755,6 +789,25 @@ mod tests {
             swap.command,
             Command::Plugin {
                 action: PluginAction::Swap { .. }
+            }
+        ));
+
+        let config_set = Cli::try_parse_from([
+            "ecomrust",
+            "plugin",
+            "config",
+            "set",
+            "ecomrust.tax.india-gst",
+            "--file",
+            "config.json",
+        ])
+        .expect("parse plugin config set");
+        assert!(matches!(
+            config_set.command,
+            Command::Plugin {
+                action: PluginAction::Config {
+                    action: PluginConfigAction::Set { .. }
+                }
             }
         ));
 
