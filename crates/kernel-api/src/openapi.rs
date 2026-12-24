@@ -270,7 +270,16 @@ fn store_paths() -> Value {
     json!({
             "/v1/store/products": {
                 "get": {
-                    "summary": "List active products across vendors. This read needs no staff session. Only active products are returned. Public JSON omits sku and active."
+                    "summary": "List and search active products across vendors. This read needs no staff session. Only active products are returned. Public JSON omits sku and active. Supports optional q, currency, min_price, max_price, sort (title, price_asc, price_desc), limit (1..=100), and offset query parameters.",
+                    "parameters": [
+                        { "name": "q", "in": "query", "required": false, "schema": { "type": "string", "maxLength": 120 } },
+                        { "name": "currency", "in": "query", "required": false, "schema": { "type": "string", "minLength": 3, "maxLength": 3 } },
+                        { "name": "min_price", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } },
+                        { "name": "max_price", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } },
+                        { "name": "sort", "in": "query", "required": false, "schema": { "type": "string", "enum": ["title", "price_asc", "price_desc"] } },
+                        { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100 } },
+                        { "name": "offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } }
+                    ]
                 }
             },
             "/v1/store/products/{id}": {
