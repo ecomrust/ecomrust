@@ -1,7 +1,8 @@
-use sqlx::Row;
+use sqlx::{Postgres, QueryBuilder, Row};
 use storage_contract::{
     CatalogInventoryPort, InventoryLevelRow, PersistError, ProductMediaRow, ProductRow,
-    ProductVariantRow, ReserveOutcome, StockReservationRow, WarehouseRow,
+    ProductVariantRow, PublicProductQuery, PublicProductSort, ReserveOutcome, StockReservationRow,
+    WarehouseRow,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -38,6 +39,99 @@ impl CatalogInventoryPort for PgTx {
         .fetch_all(&mut **tx)
         .await
         .map_err(map_sqlx)?;
+        Ok(rows.iter().map(decode_product).collect())
+    }
+
+    async fn search_public_products(
+        &mut self,
+        query: &PublicProductQuery,
+    ) -> Result<Vec<ProductRow>, PersistError> {
+        let tx = self.tx_mut()?;
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "SELECT p.id, p.vendor_id, p.sku, p.title, p.currency, p.price_minor, p.active \
+             FROM products p \
+             LEFT JOIN LATERAL ( \
+                 SELECT \
+                     COALESCE(MIN(COALESCE(v.price_minor, p.price_minor)), p.price_minor) AS eff_min_price, \
+                     COALESCE(MAX(COALESCE(v.price_minor, p.price_minor)), p.price_minor) AS eff_max_price \
+                 FROM product_variants v \
+                 WHERE v.product_id = p.id AND v.active = TRUE \
+             ) vp ON TRUE \
+             WHERE p.active = TRUE",
+        );
+
+        if let Some(ref keyword) = query.q {
+            let escaped = escape_ilike_pattern(keyword);
+            let pattern = format!("%{escaped}%");
+            qb.push(" AND (p.title ILIKE ");
+            qb.push_bind(pattern.clone());
+            qb.push(
+                " ESCAPE '\\' OR EXISTS ( \
+                    SELECT 1 FROM product_variants pv \
+                    WHERE pv.product_id = p.id AND pv.active = TRUE AND (pv.size ILIKE ",
+            );
+            qb.push_bind(pattern.clone());
+            qb.push(" ESCAPE '\\' OR pv.color ILIKE ");
+            qb.push_bind(pattern);
+            qb.push(" ESCAPE '\\')))");
+        }
+
+        if let Some(ref currency) = query.currency {
+            qb.push(" AND p.currency = ");
+            qb.push_bind(currency.clone());
+        }
+
+        if query.min_price.is_some() || query.max_price.is_some() {
+            qb.push(
+                " AND ((NOT EXISTS ( \
+                    SELECT 1 FROM product_variants pv \
+                    WHERE pv.product_id = p.id AND pv.active = TRUE \
+                )",
+            );
+            if let Some(min_p) = query.min_price {
+                qb.push(" AND p.price_minor >= ");
+                qb.push_bind(min_p);
+            }
+            if let Some(max_p) = query.max_price {
+                qb.push(" AND p.price_minor <= ");
+                qb.push_bind(max_p);
+            }
+            qb.push(
+                ") OR EXISTS ( \
+                    SELECT 1 FROM product_variants pv \
+                    WHERE pv.product_id = p.id AND pv.active = TRUE",
+            );
+            if let Some(min_p) = query.min_price {
+                qb.push(" AND COALESCE(pv.price_minor, p.price_minor) >= ");
+                qb.push_bind(min_p);
+            }
+            if let Some(max_p) = query.max_price {
+                qb.push(" AND COALESCE(pv.price_minor, p.price_minor) <= ");
+                qb.push_bind(max_p);
+            }
+            qb.push("))");
+        }
+
+        match query.sort {
+            PublicProductSort::Title => qb.push(" ORDER BY p.title ASC, p.id ASC"),
+            PublicProductSort::PriceAsc => {
+                qb.push(" ORDER BY vp.eff_min_price ASC, p.title ASC, p.id ASC")
+            }
+            PublicProductSort::PriceDesc => {
+                qb.push(" ORDER BY vp.eff_max_price DESC, p.title ASC, p.id ASC")
+            }
+        };
+
+        if let Some(limit) = query.limit {
+            qb.push(" LIMIT ");
+            qb.push_bind(limit);
+        }
+        if query.offset > 0 {
+            qb.push(" OFFSET ");
+            qb.push_bind(query.offset);
+        }
+
+        let rows = qb.build().fetch_all(&mut **tx).await.map_err(map_sqlx)?;
         Ok(rows.iter().map(decode_product).collect())
     }
 
@@ -522,4 +616,18 @@ fn decode_reservation(row: &sqlx::postgres::PgRow) -> StockReservationRow {
         idempotency_key: row.get("idempotency_key"),
         expires_at: row.get("expires_at"),
     }
+}
+
+fn escape_ilike_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }

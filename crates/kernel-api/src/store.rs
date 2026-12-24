@@ -3,13 +3,15 @@
 use std::collections::BTreeMap;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_TYPE, HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use storage_contract::{
-    CatalogInventoryPort, ProductMediaRow, ProductRow, ProductVariantRow, StoragePort, StorageTx,
+    CatalogInventoryPort, ProductMediaRow, ProductRow, ProductVariantRow, PublicProductQuery,
+    PublicProductSort, StoragePort, StorageTx,
 };
 use time::format_description::well_known::Rfc3339;
 use tokio::io::AsyncReadExt as _;
@@ -60,17 +62,153 @@ pub(crate) struct PublicProductView {
     variants: Vec<PublicVariantView>,
 }
 
-/// `GET /v1/store/products` — every active product, with no session check.
-pub(crate) async fn list_public_products_route(State(state): State<AppState>) -> Response {
+const MAX_SEARCH_QUERY_LEN: usize = 120;
+const MAX_PUBLIC_PRODUCTS_LIMIT: i64 = 100;
+
+/// Raw query parameters accepted on `GET /v1/store/products`.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct RawPublicProductsQuery {
+    q: Option<String>,
+    currency: Option<String>,
+    min_price: Option<String>,
+    max_price: Option<String>,
+    sort: Option<String>,
+    limit: Option<String>,
+    offset: Option<String>,
+}
+
+fn parse_public_products_query(
+    raw: RawPublicProductsQuery,
+) -> Result<PublicProductQuery, &'static str> {
+    let q = match raw.q {
+        Some(val) => {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().count() > MAX_SEARCH_QUERY_LEN {
+                return Err("q must be at most 120 characters");
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+
+    let currency = match raw.currency {
+        Some(val) => {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() == 3 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+                Some(trimmed.to_ascii_uppercase())
+            } else {
+                return Err("currency must be a 3-letter ASCII code");
+            }
+        }
+        None => None,
+    };
+
+    let min_price = match raw.min_price {
+        Some(val) if !val.trim().is_empty() => {
+            let parsed = val
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| "min_price must be a non-negative integer")?;
+            if parsed < 0 {
+                return Err("min_price must be a non-negative integer");
+            }
+            Some(parsed)
+        }
+        _ => None,
+    };
+
+    let max_price = match raw.max_price {
+        Some(val) if !val.trim().is_empty() => {
+            let parsed = val
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| "max_price must be a non-negative integer")?;
+            if parsed < 0 {
+                return Err("max_price must be a non-negative integer");
+            }
+            Some(parsed)
+        }
+        _ => None,
+    };
+
+    if let (Some(min_p), Some(max_p)) = (min_price, max_price)
+        && min_p > max_p
+    {
+        return Err("min_price must be less than or equal to max_price");
+    }
+
+    let sort = match raw.sort.as_deref().map(str::trim) {
+        None | Some("") | Some("title") => PublicProductSort::Title,
+        Some("price_asc") => PublicProductSort::PriceAsc,
+        Some("price_desc") => PublicProductSort::PriceDesc,
+        Some(_) => return Err("sort must be one of title, price_asc, or price_desc"),
+    };
+
+    let limit = match raw.limit {
+        Some(val) if !val.trim().is_empty() => {
+            let parsed = val
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| "limit must be an integer between 1 and 100")?;
+            if !(1..=MAX_PUBLIC_PRODUCTS_LIMIT).contains(&parsed) {
+                return Err("limit must be an integer between 1 and 100");
+            }
+            Some(parsed)
+        }
+        _ => None,
+    };
+
+    let offset = match raw.offset {
+        Some(val) if !val.trim().is_empty() => {
+            let parsed = val
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| "offset must be a non-negative integer")?;
+            if parsed < 0 {
+                return Err("offset must be a non-negative integer");
+            }
+            parsed
+        }
+        _ => 0,
+    };
+
+    Ok(PublicProductQuery {
+        q,
+        currency,
+        min_price,
+        max_price,
+        sort,
+        limit,
+        offset,
+    })
+}
+
+/// `GET /v1/store/products` — active products with optional search, filter, sort, and pagination.
+pub(crate) async fn list_public_products_route(
+    State(state): State<AppState>,
+    Query(raw): Query<RawPublicProductsQuery>,
+) -> Response {
+    let query = match parse_public_products_query(raw) {
+        Ok(q) => q,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+        }
+    };
+
     let mut tx = match state.store().begin().await {
         Ok(tx) => tx,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let products = match tx.list_products().await {
+    let products = match tx.search_public_products(&query).await {
         Ok(rows) => rows,
         Err(err) => {
             let _ = tx.rollback().await;
-            tracing::error!(error = %err, "failed to list public products");
+            tracing::error!(error = %err, "failed to search public products");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
@@ -105,14 +243,9 @@ fn public_products(
         }
     }
 
-    let mut active: Vec<ProductRow> = products
+    products
         .into_iter()
         .filter(|product| product.active)
-        .collect();
-    active.sort_by(|left, right| left.title.cmp(&right.title).then(left.id.cmp(&right.id)));
-
-    active
-        .into_iter()
         .map(|product| {
             let mut rows = by_product.remove(&product.id).unwrap_or_default();
             rows.sort_by_key(|variant| variant.id);
