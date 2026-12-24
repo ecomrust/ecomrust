@@ -155,6 +155,55 @@ fn storage_failure(context: &'static str, err: &PersistError) -> Response {
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
+async fn finish_guest_replay<T: OrderOutboxPort + StorageTx>(
+    mut tx: T,
+    existing: OrderRow,
+    normalized_email: &str,
+) -> Response {
+    if existing.guest_email.as_deref() != Some(normalized_email) {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::CONFLICT, "idempotency key is already in use");
+    }
+    let lines = match tx.list_order_lines(existing.id).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return storage_failure("list_order_lines", &err);
+        }
+    };
+    if let Err(err) = tx.commit().await {
+        return storage_failure("commit", &err);
+    }
+    (
+        StatusCode::OK,
+        Json(ShopperOrderView::from_stored(existing, lines)),
+    )
+        .into_response()
+}
+
+async fn replay_guest_order(
+    state: &AppState,
+    idem_key: &str,
+    normalized_email: &str,
+    fallback: Response,
+) -> Response {
+    let mut tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    match tx.find_order_by_idempotency_key(idem_key).await {
+        Ok(Some(existing)) => finish_guest_replay(tx, existing, normalized_email).await,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            fallback
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            storage_failure("find_order_by_idempotency_key", &err)
+        }
+    }
+}
+
 enum ReserveLineError {
     InsufficientStock,
     Storage(Response),
@@ -308,6 +357,15 @@ pub(crate) async fn place_guest_checkout_route(
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
 
+    match tx.find_order_by_idempotency_key(&idem_key).await {
+        Ok(Some(existing)) => return finish_guest_replay(tx, existing, &email).await,
+        Ok(None) => {}
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return storage_failure("find_order_by_idempotency_key", &err);
+        }
+    }
+
     let cart = match resolve_cart(&mut tx, &req.lines).await {
         Ok(cart) => cart,
         Err(resp) => {
@@ -350,7 +408,13 @@ pub(crate) async fn place_guest_checkout_route(
             Ok(picked) => reserved_for_line[idx] = Some(picked),
             Err(ReserveLineError::InsufficientStock) => {
                 let _ = tx.rollback().await;
-                return error_response(StatusCode::CONFLICT, "insufficient available stock");
+                return replay_guest_order(
+                    &state,
+                    &idem_key,
+                    &email,
+                    error_response(StatusCode::CONFLICT, "insufficient available stock"),
+                )
+                .await;
             }
             Err(ReserveLineError::Storage(resp)) => {
                 let _ = tx.rollback().await;
@@ -414,12 +478,24 @@ pub(crate) async fn place_guest_checkout_route(
     let created = match tx.create_order(&order_row).await {
         Ok(existing) if existing.id != order_row.id => {
             let _ = tx.rollback().await;
-            return error_response(StatusCode::CONFLICT, "idempotency key is already in use");
+            return replay_guest_order(
+                &state,
+                &order_row.idempotency_key,
+                order_row.guest_email.as_deref().unwrap_or(""),
+                error_response(StatusCode::CONFLICT, "idempotency key is already in use"),
+            )
+            .await;
         }
         Ok(order) => order,
         Err(PersistError::Conflict { .. }) => {
             let _ = tx.rollback().await;
-            return error_response(StatusCode::CONFLICT, "idempotency key is already in use");
+            return replay_guest_order(
+                &state,
+                &order_row.idempotency_key,
+                order_row.guest_email.as_deref().unwrap_or(""),
+                error_response(StatusCode::CONFLICT, "idempotency key is already in use"),
+            )
+            .await;
         }
         Err(err) => {
             let _ = tx.rollback().await;

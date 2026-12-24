@@ -397,6 +397,10 @@ pub async fn create_order_route(
 
     // Idempotent retry: return existing order without double-reserving or duplicating outbox events.
     if let Ok(Some(existing)) = tx.find_order_by_idempotency_key(idem_key).await {
+        if existing.guest_email.is_some() {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::CONFLICT, "idempotency key is already in use");
+        }
         if let Err(r) = authorize_user(
             &state,
             actor_id,
@@ -520,6 +524,10 @@ pub async fn create_order_route(
                     return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
                 }
             };
+            if order.guest_email.is_some() {
+                let _ = replay.rollback().await;
+                return error_response(StatusCode::CONFLICT, "idempotency key is already in use");
+            }
             if let Err(r) = authorize_user(
                 &state,
                 actor_id,

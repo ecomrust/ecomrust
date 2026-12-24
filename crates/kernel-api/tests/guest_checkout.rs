@@ -1440,3 +1440,441 @@ async fn falls_through_when_best_warehouse_loses() {
         (10, 9, 1)
     );
 }
+
+#[tokio::test]
+async fn replays_same_key_and_email() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, ALL_PERMS).await;
+
+    let vendor_id = create_vendor(&store, &cookie, "Fake Replay Vendor").await;
+    let (product_id, _) = create_product(
+        &store,
+        &cookie,
+        vendor_id,
+        "SKU-REPLAY-1",
+        "USD",
+        1000,
+        json!([]),
+    )
+    .await;
+    let wh_id = create_warehouse(&store, &cookie, vendor_id, "WH-REPLAY-1").await;
+    set_stock(&store, &cookie, wh_id, product_id, 5).await;
+
+    let first = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "replay@example.test",
+                "idempotency_key": "guest-replay-key-1",
+                "lines": [{"product_id": product_id, "quantity": 2}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(first.status, 201);
+    let first_body: Value = serde_json::from_slice(&first.body).expect("json");
+    assert_eq!(
+        stock_levels(&store, &cookie, wh_id, product_id).await,
+        (5, 2, 3)
+    );
+
+    // Repeat with differently cased email + whitespace returns 200 and identical body without reserving again.
+    let second = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "  REPLAY@Example.TEST ",
+                "idempotency_key": "guest-replay-key-1",
+                "lines": [{"product_id": product_id, "quantity": 2}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(second.status, 200);
+    let second_body: Value = serde_json::from_slice(&second.body).expect("json");
+    assert_eq!(second_body, first_body);
+    assert_eq!(
+        stock_levels(&store, &cookie, wh_id, product_id).await,
+        (5, 2, 3)
+    );
+    assert_eq!(count_rows(&store, "orders").await, 1);
+
+    // Deactivate the product and drain remaining stock; replay still returns 200 and the original order.
+    sqlx::query("UPDATE products SET active = false WHERE id = $1")
+        .bind(product_id)
+        .execute(store.pool())
+        .await
+        .expect("deactivate product");
+    set_stock(&store, &cookie, wh_id, product_id, 2).await;
+
+    let after_hide = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "replay@example.test",
+                "idempotency_key": "guest-replay-key-1",
+                "lines": [{"product_id": product_id, "quantity": 2}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(after_hide.status, 200);
+    let after_hide_body: Value = serde_json::from_slice(&after_hide.body).expect("json");
+    assert_eq!(after_hide_body["id"], first_body["id"]);
+
+    // Repeat with different line quantity still returns 200 and the original order lines unchanged.
+    let diff_lines = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "replay@example.test",
+                "idempotency_key": "guest-replay-key-1",
+                "lines": [{"product_id": product_id, "quantity": 9}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(diff_lines.status, 200);
+    let diff_body: Value = serde_json::from_slice(&diff_lines.body).expect("json");
+    assert_eq!(diff_body, first_body);
+    assert_eq!(diff_body["lines"][0]["quantity"], 2);
+}
+
+#[tokio::test]
+async fn conflicts_on_foreign_key_use() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, ALL_PERMS).await;
+
+    let vendor_id = create_vendor(&store, &cookie, "Fake Foreign Key Vendor").await;
+    let (product_id, _) = create_product(
+        &store,
+        &cookie,
+        vendor_id,
+        "SKU-FOREIGN-1",
+        "USD",
+        1000,
+        json!([]),
+    )
+    .await;
+    let wh_id = create_warehouse(&store, &cookie, vendor_id, "WH-FOREIGN-1").await;
+    set_stock(&store, &cookie, wh_id, product_id, 10).await;
+
+    let placed = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "alice@example.test",
+                "idempotency_key": "shared-guest-key-01",
+                "lines": [{"product_id": product_id, "quantity": 2}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(placed.status, 201);
+    let placed_body: Value = serde_json::from_slice(&placed.body).expect("json");
+    let guest_order_id = placed_body["id"].as_str().expect("id");
+
+    // Same key with a different email returns 409 without order id or email, and reserves nothing.
+    let other_email = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "bob@example.test",
+                "idempotency_key": "shared-guest-key-01",
+                "lines": [{"product_id": product_id, "quantity": 1}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(other_email.status, 409);
+    let other_text = String::from_utf8_lossy(&other_email.body);
+    assert!(!other_text.contains(guest_order_id));
+    assert!(!other_text.contains("alice@example.test"));
+    assert!(!other_text.contains("bob@example.test"));
+    assert_eq!(
+        stock_levels(&store, &cookie, wh_id, product_id).await,
+        (10, 2, 8)
+    );
+
+    // Create a staff order, then attempt guest checkout with that staff idempotency key -> 409, no order id.
+    let staff_order = oneshot(
+        &store,
+        "POST",
+        "/v1/orders",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "warehouse_id": wh_id,
+                "product_id": product_id,
+                "quantity": 1,
+                "idempotency_key": "staff-owned-key-01"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(staff_order.status, 201);
+    let staff_body: Value = serde_json::from_slice(&staff_order.body).expect("json");
+    let staff_order_id = staff_body["id"].as_str().expect("staff order id");
+
+    let guest_reusing_staff = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "alice@example.test",
+                "idempotency_key": "staff-owned-key-01",
+                "lines": [{"product_id": product_id, "quantity": 1}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(guest_reusing_staff.status, 409);
+    let reuse_text = String::from_utf8_lossy(&guest_reusing_staff.body);
+    assert!(!reuse_text.contains(staff_order_id));
+    assert_eq!(
+        stock_levels(&store, &cookie, wh_id, product_id).await,
+        (10, 3, 7)
+    );
+}
+
+#[tokio::test]
+async fn staff_create_conflicts_on_guest_key() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, ALL_PERMS).await;
+
+    let vendor_id = create_vendor(&store, &cookie, "Fake Staff Conflict Vendor").await;
+    let (product_id, _) = create_product(
+        &store,
+        &cookie,
+        vendor_id,
+        "SKU-STAFF-CONFLICT",
+        "USD",
+        1000,
+        json!([]),
+    )
+    .await;
+    let wh_id = create_warehouse(&store, &cookie, vendor_id, "WH-STAFF-CONFLICT").await;
+    set_stock(&store, &cookie, wh_id, product_id, 10).await;
+
+    let guest = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "guest-owner@example.test",
+                "idempotency_key": "guest-owned-key-99",
+                "lines": [{"product_id": product_id, "quantity": 1}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(guest.status, 201);
+    let guest_body: Value = serde_json::from_slice(&guest.body).expect("json");
+    let guest_order_id = guest_body["id"].as_str().expect("id");
+
+    // Staff POST /v1/orders with the guest key returns 409 and does not return the guest order.
+    let staff_order = oneshot(
+        &store,
+        "POST",
+        "/v1/orders",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "warehouse_id": wh_id,
+                "product_id": product_id,
+                "quantity": 1,
+                "idempotency_key": "guest-owned-key-99"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(staff_order.status, 409);
+    let staff_order_text = String::from_utf8_lossy(&staff_order.body);
+    assert!(!staff_order_text.contains(guest_order_id));
+
+    // Staff POST /v1/order-drafts with the guest key also returns 409 and does not return the guest order.
+    let staff_draft = oneshot(
+        &store,
+        "POST",
+        "/v1/order-drafts",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "idempotency_key": "guest-owned-key-99"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(staff_draft.status, 409);
+    let staff_draft_text = String::from_utf8_lossy(&staff_draft.body);
+    assert!(!staff_draft_text.contains(guest_order_id));
+
+    // GET /v1/orders still holds only the single original guest order.
+    let list = oneshot(&store, "GET", "/v1/orders", Some(&cookie), None).await;
+    assert_eq!(list.status, 200);
+    let list_body: Value = serde_json::from_slice(&list.body).expect("list json");
+    assert_eq!(
+        list_body["orders"].as_array().expect("orders array").len(),
+        1
+    );
+
+    // Staff replay of a staff-created order still returns 200 with that staff order.
+    let s1 = oneshot(
+        &store,
+        "POST",
+        "/v1/orders",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "warehouse_id": wh_id,
+                "product_id": product_id,
+                "quantity": 1,
+                "idempotency_key": "staff-replay-ok-01"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(s1.status, 201);
+    let s1_body: Value = serde_json::from_slice(&s1.body).expect("json");
+    let s2 = oneshot(
+        &store,
+        "POST",
+        "/v1/orders",
+        Some(&cookie),
+        Some(
+            &json!({
+                "vendor_id": vendor_id,
+                "warehouse_id": wh_id,
+                "product_id": product_id,
+                "quantity": 1,
+                "idempotency_key": "staff-replay-ok-01"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(s2.status, 200);
+    let s2_body: Value = serde_json::from_slice(&s2.body).expect("json");
+    assert_eq!(s2_body["id"], s1_body["id"]);
+}
+
+#[tokio::test]
+async fn concurrent_same_key_creates_one_order() {
+    let (store, _schema) = migrated_store().await;
+    let cookie = headquarters(&store, ALL_PERMS).await;
+
+    let vendor_id = create_vendor(&store, &cookie, "Fake Concurrent Vendor").await;
+    let (product_id, _) = create_product(
+        &store,
+        &cookie,
+        vendor_id,
+        "SKU-CONC-1",
+        "USD",
+        1000,
+        json!([]),
+    )
+    .await;
+    let wh_id = create_warehouse(&store, &cookie, vendor_id, "WH-CONC-1").await;
+
+    for round in 0..5_i64 {
+        // Exact stock for this round: on_hand = already_reserved + 2 so only one reservation fits.
+        let already_reserved = round * 2;
+        set_stock(&store, &cookie, wh_id, product_id, already_reserved + 2).await;
+
+        let key = format!("concurrent-guest-key-{round}");
+        let body = json!({
+            "email": "racer@example.test",
+            "idempotency_key": key,
+            "lines": [{"product_id": product_id, "quantity": 2}]
+        })
+        .to_string();
+
+        let (r1, r2) = tokio::join!(
+            oneshot(&store, "POST", "/v1/store/checkout", None, Some(&body)),
+            oneshot(&store, "POST", "/v1/store/checkout", None, Some(&body)),
+        );
+
+        let mut statuses = [r1.status, r2.status];
+        statuses.sort_unstable();
+        assert_eq!(
+            statuses,
+            [200, 201],
+            "round {round} concurrent same-key statuses must be 200 and 201"
+        );
+
+        let b1: Value = serde_json::from_slice(&r1.body).expect("r1 json");
+        let b2: Value = serde_json::from_slice(&r2.body).expect("r2 json");
+        assert_eq!(b1["id"], b2["id"], "both callers receive the same order id");
+        assert_eq!(b1, b2, "both callers receive identical shopper JSON");
+
+        let count: i64 = sqlx::query("SELECT COUNT(*) AS n FROM orders WHERE idempotency_key = $1")
+            .bind(&key)
+            .fetch_one(store.pool())
+            .await
+            .expect("count key")
+            .get("n");
+        assert_eq!(count, 1, "exactly one order row for key {key}");
+
+        assert_eq!(
+            stock_levels(&store, &cookie, wh_id, product_id).await.1,
+            already_reserved + 2,
+            "reserved stock increased exactly once"
+        );
+    }
+
+    // Failed write whose key has no stored row still returns the original 409 error.
+    let no_stock = oneshot(
+        &store,
+        "POST",
+        "/v1/store/checkout",
+        None,
+        Some(
+            &json!({
+                "email": "racer@example.test",
+                "idempotency_key": "concurrent-no-row-short",
+                "lines": [{"product_id": product_id, "quantity": 1}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(no_stock.status, 409);
+}
