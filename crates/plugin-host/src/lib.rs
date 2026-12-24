@@ -14,10 +14,15 @@ use uuid::Uuid;
 
 pub use wasm::{
     DEFAULT_FUEL_BUDGET, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_TABLE_ELEMENTS, ExecutionLimits,
+    MAX_JSON_INPUT_BYTES, MAX_JSON_OUTPUT_BYTES, V2_ALLOC_EXPORT, V2_MEMORY_EXPORT,
+    V2_VALIDATE_CONFIG_EXPORT,
 };
 
-/// Current supported plugin ABI version.
+/// Current supported plugin ABI version (zero-argument entrypoint, capability-gated imports).
 pub const ABI_VERSION: &str = "ecomrust.plugin.abi/v1";
+
+/// JSON-in, JSON-out plugin ABI version. v2 plugins import nothing and request no capabilities.
+pub const ABI_VERSION_V2: &str = "ecomrust.plugin.abi/v2";
 
 /// Maximum length for plugin identifiers and entrypoint names.
 const MAX_IDENT_LEN: usize = 64;
@@ -234,6 +239,18 @@ pub enum PluginError {
     /// Other runtime execution error inside the Wasm sandbox.
     #[error("plugin execution failed: {0}")]
     ExecutionFailed(String),
+    /// Consent named a capability the plugin does not request.
+    #[error("consent names capability '{0}' that the plugin does not request")]
+    UnrequestedConsent(Capability),
+    /// JSON input exceeds the host limit for v2 plugins.
+    #[error("plugin input exceeds the size limit")]
+    InputTooLarge,
+    /// JSON output exceeds the host limit for v2 plugins.
+    #[error("plugin output exceeds the size limit")]
+    OutputTooLarge,
+    /// v2 plugin returned a malformed or out-of-bounds output envelope.
+    #[error("plugin returned invalid output: {0}")]
+    InvalidPluginOutput(String),
 }
 
 /// Computes the lowercase hex SHA-256 digest of `bytes`.
@@ -328,10 +345,10 @@ pub fn inspect_manifest(
     if !is_valid_checksum_hex(&manifest.checksum_sha256) {
         return Err(PluginError::InvalidField("checksum_sha256"));
     }
-    if manifest.abi_version != ABI_VERSION {
+    if manifest.abi_version != ABI_VERSION && manifest.abi_version != ABI_VERSION_V2 {
         return Err(PluginError::AbiMismatch {
             found: manifest.abi_version.clone(),
-            expected: ABI_VERSION,
+            expected: ABI_VERSION_V2,
         });
     }
 
@@ -344,6 +361,12 @@ pub fn inspect_manifest(
     }
 
     wasm::validate_wasm_binary(artifact_bytes)?;
+    if manifest.abi_version == ABI_VERSION_V2 {
+        if !manifest.requested_capabilities.is_empty() {
+            return Err(PluginError::InvalidField("requested_capabilities"));
+        }
+        wasm::validate_module_v2(artifact_bytes, &manifest.entrypoint)?;
+    }
 
     let dedup_caps: Vec<Capability> = manifest
         .requested_capabilities
@@ -467,18 +490,50 @@ pub fn authorize_install(
     consent: Option<&ConsentGrant>,
 ) -> Result<(PluginInspection, SandboxContext), PluginError> {
     let inspection = inspect_manifest(manifest, artifact_bytes)?;
-    let Some(grant) = consent else {
-        return Err(PluginError::ConsentRequired(manifest.id.clone()));
-    };
-    for &cap in &inspection.requested_capabilities {
-        if !grant.granted.contains(&cap) {
-            return Err(PluginError::CapabilityDenied(cap));
+    let requested: BTreeSet<Capability> =
+        inspection.requested_capabilities.iter().copied().collect();
+
+    // A plugin that requests nothing installs with zero consent, with or without a grant.
+    // Any requested capability needs a grant that matches the request exactly.
+    if !requested.is_empty() {
+        let Some(grant) = consent else {
+            return Err(PluginError::ConsentRequired(manifest.id.clone()));
+        };
+        for &cap in &requested {
+            if !grant.granted.contains(&cap) {
+                return Err(PluginError::CapabilityDenied(cap));
+            }
         }
     }
-    let granted: BTreeSet<Capability> = inspection.requested_capabilities.iter().copied().collect();
-    let sandbox = SandboxContext::new(manifest.id.clone(), granted);
-    sandbox.validate_module(artifact_bytes, &manifest.entrypoint)?;
+    if let Some(grant) = consent {
+        for &cap in &grant.granted {
+            if !requested.contains(&cap) {
+                return Err(PluginError::UnrequestedConsent(cap));
+            }
+        }
+    }
+
+    let sandbox = SandboxContext::new(manifest.id.clone(), requested);
+    if manifest.abi_version == ABI_VERSION {
+        sandbox.validate_module(artifact_bytes, &manifest.entrypoint)?;
+    }
     Ok((inspection, sandbox))
+}
+
+/// Calls a v2 plugin export with a JSON document and returns the raw JSON output bytes.
+///
+/// `export` is the compute entrypoint (for example the manifest entrypoint) or
+/// [`V2_VALIDATE_CONFIG_EXPORT`]. The plugin is instantiated with no host imports, so it
+/// cannot read the database, the network, or the clock.
+///
+/// # Errors
+///
+/// Returns [`PluginError::InputTooLarge`], [`PluginError::OutputTooLarge`],
+/// [`PluginError::InvalidPluginOutput`], [`PluginError::InvalidArtifact`],
+/// [`PluginError::FuelExhausted`], [`PluginError::MemoryLimitExceeded`],
+/// [`PluginError::TimeoutExceeded`], or [`PluginError::ExecutionFailed`].
+pub fn call_json_v2(wasm_bytes: &[u8], export: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+    wasm::call_json_export_v2(wasm_bytes, export, input)
 }
 
 #[cfg(test)]

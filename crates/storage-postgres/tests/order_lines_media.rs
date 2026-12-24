@@ -46,6 +46,7 @@ fn fake_product(vendor_id: Uuid, price_minor: i64) -> ProductRow {
         currency: "USD".to_owned(),
         price_minor,
         active: true,
+        tax_code: None,
     }
 }
 
@@ -55,6 +56,7 @@ fn fake_warehouse(vendor_id: Uuid) -> WarehouseRow {
         vendor_id,
         code: format!("WH-{}", fake_id()),
         name: "Fake warehouse".to_owned(),
+        state_code: None,
     }
 }
 
@@ -86,6 +88,8 @@ fn draft_order(vendor_id: Uuid) -> OrderRow {
         shipping_quote_id: None,
         refunded_minor: 0,
         guest_email: None,
+        ship_to_state_code: None,
+        tax_provider: None,
     }
 }
 
@@ -348,6 +352,15 @@ fn line(
         fulfillment_state: "open".to_owned(),
         fulfillment_ref: None,
         fulfilled_at: None,
+        discount_minor: 0,
+        tax_minor: 0,
+        cgst_minor: 0,
+        sgst_minor: 0,
+        utgst_minor: 0,
+        igst_minor: 0,
+        hsn_code: None,
+        tax_rate_bps: 0,
+        tax_provider: None,
     }
 }
 

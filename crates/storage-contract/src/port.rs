@@ -378,6 +378,23 @@ pub trait PluginPort {
         &mut self,
         id: &str,
     ) -> impl Future<Output = Result<bool, PersistError>> + Send;
+
+    /// Loads the stored JSON configuration for one installed plugin.
+    ///
+    /// Returns `Ok(None)` if the plugin does not exist.
+    fn get_plugin_config(
+        &mut self,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<serde_json::Value>, PersistError>> + Send;
+
+    /// Replaces the stored JSON configuration for one installed plugin.
+    ///
+    /// Returns `Ok(false)` if the plugin does not exist.
+    fn set_plugin_config(
+        &mut self,
+        id: &str,
+        config: &serde_json::Value,
+    ) -> impl Future<Output = Result<bool, PersistError>> + Send;
 }
 
 /// Durable catalog product row.
@@ -397,6 +414,8 @@ pub struct ProductRow {
     pub price_minor: i64,
     /// Whether the product is active.
     pub active: bool,
+    /// Optional tax classification code (e.g. India GST HSN/SAC code).
+    pub tax_code: Option<String>,
 }
 
 /// Durable product variant row with size and color attributes.
@@ -450,6 +469,8 @@ pub struct WarehouseRow {
     pub code: String,
     /// Display name.
     pub name: String,
+    /// Optional two-digit GST/tax origin state code (e.g. `"27"` for Maharashtra).
+    pub state_code: Option<String>,
 }
 
 /// Durable inventory level row for a (warehouse, product) pair.
@@ -716,6 +737,10 @@ pub struct OrderRow {
     pub refunded_minor: i64,
     /// Normalized shopper email for guest checkouts (`None` for staff-created orders).
     pub guest_email: Option<String>,
+    /// Optional two-digit destination state code for tax calculation.
+    pub ship_to_state_code: Option<String>,
+    /// Tax provider identifier recorded when a tax plugin computed this order (`None` for manual).
+    pub tax_provider: Option<String>,
 }
 
 /// Persisted return of one order line.
@@ -762,6 +787,24 @@ pub struct OrderLineRow {
     pub fulfillment_ref: Option<String>,
     /// Time the line was marked fulfilled.
     pub fulfilled_at: Option<OffsetDateTime>,
+    /// Allocated order discount on this line in minor currency units.
+    pub discount_minor: i64,
+    /// Computed tax on this line in minor currency units.
+    pub tax_minor: i64,
+    /// Central GST component in minor currency units.
+    pub cgst_minor: i64,
+    /// State GST component in minor currency units.
+    pub sgst_minor: i64,
+    /// Union Territory GST component in minor currency units.
+    pub utgst_minor: i64,
+    /// Integrated GST component in minor currency units.
+    pub igst_minor: i64,
+    /// HSN/SAC code snapshot used for tax calculation.
+    pub hsn_code: Option<String>,
+    /// Tax rate in basis points snapshot used for tax calculation.
+    pub tax_rate_bps: i32,
+    /// Tax provider identifier snapshot (`None` for manual path).
+    pub tax_provider: Option<String>,
 }
 
 /// Parameters for an atomic order state transition.

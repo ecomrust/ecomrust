@@ -86,6 +86,30 @@ impl PluginPort for PgTx {
             .map_err(map_sqlx)?;
         Ok(res.rows_affected() > 0)
     }
+
+    async fn get_plugin_config(&mut self, id: &str) -> Result<Option<Value>, PersistError> {
+        let tx = self.tx_mut()?;
+        let row = sqlx::query("SELECT config FROM installed_plugins WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_sqlx)?;
+        match row {
+            Some(r) => Ok(Some(r.try_get::<Value, _>("config").map_err(map_sqlx)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn set_plugin_config(&mut self, id: &str, config: &Value) -> Result<bool, PersistError> {
+        let tx = self.tx_mut()?;
+        let res = sqlx::query("UPDATE installed_plugins SET config = $2 WHERE id = $1")
+            .bind(id)
+            .bind(config)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(res.rows_affected() > 0)
+    }
 }
 
 fn decode_plugin_row(row: &sqlx::postgres::PgRow) -> Result<InstalledPluginRow, PersistError> {

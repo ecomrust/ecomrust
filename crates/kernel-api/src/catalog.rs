@@ -46,6 +46,8 @@ pub(crate) struct CreateProductRequest {
     price_minor: i64,
     #[serde(default)]
     variants: Vec<CreateProductVariantRequest>,
+    #[serde(default)]
+    tax_code: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -106,6 +108,8 @@ pub(crate) struct CreateWarehouseRequest {
     vendor_id: Uuid,
     code: String,
     name: String,
+    #[serde(default)]
+    state_code: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -264,6 +268,12 @@ pub(crate) async fn create_product_route(
         currency: body.currency.trim().to_uppercase(),
         price_minor: body.price_minor,
         active: true,
+        tax_code: body
+            .tax_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
     };
 
     let variant_rows: Vec<ProductVariantRow> = body
@@ -510,6 +520,12 @@ pub(crate) async fn create_warehouse_route(
         vendor_id: body.vendor_id,
         code: body.code.trim().to_string(),
         name: body.name.trim().to_string(),
+        state_code: body
+            .state_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
     };
     let payload = match serde_json::to_vec(&json!({ "code": row.code })) {
         Ok(bytes) => bytes,

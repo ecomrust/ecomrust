@@ -74,6 +74,7 @@ async fn seed_product(
         currency: currency.to_string(),
         price_minor,
         active,
+        tax_code: None,
     };
     let mut tx = store.begin().await.expect("begin");
     <storage_postgres::PgTx as CatalogInventoryPort>::create_product(&mut tx, &row)
