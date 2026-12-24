@@ -30,6 +30,7 @@ mod plugins;
 mod promotions;
 mod session;
 mod store;
+mod tax;
 mod webhooks;
 
 pub use config::{Config, ConfigError};

@@ -426,6 +426,7 @@ async fn run_seed(database_url: &str) -> Result<String> {
         vendor_id,
         code: "FAKE-BOM-01".to_owned(),
         name: "Mumbai Fake Hub".to_owned(),
+        state_code: Some("27".to_owned()),
     })
     .await?;
 
@@ -437,6 +438,7 @@ async fn run_seed(database_url: &str) -> Result<String> {
         currency: "INR".to_owned(),
         price_minor: 149_900,
         active: true,
+        tax_code: Some("6109".to_owned()),
     })
     .await?;
 

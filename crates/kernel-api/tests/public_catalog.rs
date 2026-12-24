@@ -170,6 +170,7 @@ async fn list_active() {
             currency: "USD".to_owned(),
             price_minor: 9900,
             active: false,
+            tax_code: None,
         },
     )
     .await
@@ -264,6 +265,7 @@ async fn insert_product(
             currency: "USD".to_owned(),
             price_minor: 1100,
             active,
+            tax_code: None,
         },
     )
     .await

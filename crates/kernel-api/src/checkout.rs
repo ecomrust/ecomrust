@@ -15,9 +15,7 @@ use uuid::{ContextV7, Timestamp, Uuid};
 
 use crate::catalog::ORDER_RESERVATION_TTL_SECONDS;
 use crate::health::AppState;
-use crate::orders::{
-    DEFAULT_TAX_BPS, compute_manual_tax_lines, error_response, validate_non_empty,
-};
+use crate::orders::{DEFAULT_TAX_BPS, error_response, validate_non_empty};
 
 /// Maximum normalized guest email length accepted by checkout and confirmation reads.
 pub(crate) const MAX_EMAIL_LEN: usize = 254;
@@ -38,6 +36,8 @@ pub(crate) struct CheckoutRequest {
     email: String,
     idempotency_key: String,
     lines: Vec<CheckoutLine>,
+    #[serde(default)]
+    ship_to_state_code: Option<String>,
 }
 
 /// One requested cart line in a guest checkout.
@@ -110,6 +110,7 @@ struct ResolvedLine {
     quantity: i64,
     unit_price_minor: i64,
     line_subtotal_minor: i64,
+    tax_code: Option<String>,
 }
 
 struct ResolvedCart {
@@ -304,6 +305,7 @@ async fn resolve_cart<T: CatalogInventoryPort>(
             quantity: req_line.quantity,
             unit_price_minor,
             line_subtotal_minor,
+            tax_code: product.tax_code,
         });
     }
 
@@ -383,6 +385,10 @@ pub(crate) async fn place_guest_checkout_route(
             return storage_failure("list_warehouses", &err);
         }
     };
+    let warehouse_states: std::collections::HashMap<Uuid, Option<String>> = warehouses
+        .iter()
+        .map(|w| (w.id, w.state_code.clone()))
+        .collect();
     let vendor_warehouses: Vec<Uuid> = warehouses
         .into_iter()
         .filter(|w| w.vendor_id == cart.vendor_id)
@@ -428,8 +434,53 @@ pub(crate) async fn place_guest_checkout_route(
     let subtotal_minor = cart.lines.iter().fold(0_i64, |acc, line| {
         acc.saturating_add(line.line_subtotal_minor)
     });
-    let (tax_minor, tax_lines) = compute_manual_tax_lines(subtotal_minor, DEFAULT_TAX_BPS);
-    let total_minor = subtotal_minor.saturating_add(tax_minor);
+    let ship_to_state_code = req
+        .ship_to_state_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let tax_plugin = match crate::tax::find_installed_tax_plugin(&mut tx).await {
+        Ok(plugin) => plugin,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return storage_failure("list_plugins", &err);
+        }
+    };
+    let tax_inputs: Vec<crate::tax::TaxInputLine> = cart
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(idx, line)| {
+            let origin_state_code = reserved_for_line[idx]
+                .and_then(|(wh_id, _)| warehouse_states.get(&wh_id).cloned().flatten());
+            crate::tax::TaxInputLine {
+                line_subtotal_minor: line.line_subtotal_minor,
+                hsn_code: line.tax_code.clone(),
+                origin_state_code,
+            }
+        })
+        .collect();
+    let tax_outcome = match crate::tax::compute_tax(
+        subtotal_minor,
+        DEFAULT_TAX_BPS,
+        0,
+        0,
+        ship_to_state_code.as_deref(),
+        &tax_inputs,
+        tax_plugin.as_ref(),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return err.into_response();
+        }
+    };
+    let tax_minor = tax_outcome.tax_minor;
+    let tax_lines = tax_outcome.tax_lines;
+    let total_minor = tax_outcome.total_minor;
     let stored_tax_bps = i32::try_from(DEFAULT_TAX_BPS).unwrap_or(1000);
 
     let (legacy_wh, legacy_prod, legacy_qty, legacy_res) = if cart.lines.len() == 1 {
@@ -475,6 +526,8 @@ pub(crate) async fn place_guest_checkout_route(
         shipping_quote_id: None,
         refunded_minor: 0,
         guest_email: Some(email),
+        ship_to_state_code,
+        tax_provider: tax_outcome.tax_provider,
     };
 
     let created = match tx.create_order(&order_row).await {
@@ -510,6 +563,11 @@ pub(crate) async fn place_guest_checkout_route(
             let _ = tx.rollback().await;
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
+        let snap = tax_outcome
+            .line_snapshots
+            .get(idx)
+            .cloned()
+            .unwrap_or_default();
         let order_line = OrderLineRow {
             id: line.line_id,
             order_id: created.id,
@@ -523,6 +581,15 @@ pub(crate) async fn place_guest_checkout_route(
             fulfillment_state: "open".to_owned(),
             fulfillment_ref: None,
             fulfilled_at: None,
+            discount_minor: snap.discount_minor,
+            tax_minor: snap.tax_minor,
+            cgst_minor: snap.cgst_minor,
+            sgst_minor: snap.sgst_minor,
+            utgst_minor: snap.utgst_minor,
+            igst_minor: snap.igst_minor,
+            hsn_code: snap.hsn_code,
+            tax_rate_bps: snap.tax_rate_bps,
+            tax_provider: snap.tax_provider,
         };
         if let Err(err) = tx.insert_order_line(&order_line).await {
             let _ = tx.rollback().await;
