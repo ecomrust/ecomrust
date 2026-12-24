@@ -12,10 +12,11 @@ use kernel::{
     KernelError, Permission, ResourceRef, authorize_and_audit, load_session, load_staff_scope,
 };
 use plugin_host::{
-    Capability, ConsentGrant, PluginError, PluginManifest, authorize_install, inspect_manifest,
+    ABI_VERSION_V2, Capability, ConsentGrant, MAX_JSON_INPUT_BYTES, PluginError, PluginManifest,
+    V2_VALIDATE_CONFIG_EXPORT, authorize_install, call_json_v2, inspect_manifest, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use storage_contract::{AuditEvent, InstalledPluginRow, PluginPort, StoragePort, StorageTx};
 use tracing::{error, warn};
 use uuid::Uuid;
@@ -137,9 +138,14 @@ pub(crate) async fn install_plugin_route(
         Err(resp) => return resp,
     };
 
-    let consent = body.consent_granted.map(|caps| ConsentGrant {
+    // Absent or empty consent is zero consent. Plugins that request capabilities still need an exact grant.
+    let consent = Some(ConsentGrant {
         consented_by: actor_id,
-        granted: caps.into_iter().collect::<BTreeSet<_>>(),
+        granted: body
+            .consent_granted
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
     });
 
     let (inspection, sandbox) =
@@ -150,6 +156,10 @@ pub(crate) async fn install_plugin_route(
                 return plugin_error_response(err);
             }
         };
+
+    if let Err(resp) = check_tax_abi(inspection.kind.as_str(), &inspection.abi_version) {
+        return resp;
+    }
 
     let granted_capabilities: Vec<String> = sandbox
         .granted_capabilities()
@@ -177,6 +187,10 @@ pub(crate) async fn install_plugin_route(
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
+    if let Err(resp) = check_single_tax_plugin(&mut tx, &row.kind).await {
+        let _ = tx.rollback().await;
+        return resp;
+    }
     match tx.insert_installed_plugin(&row).await {
         Ok(true) => {}
         Ok(false) => {
@@ -332,9 +346,14 @@ pub(crate) async fn swap_plugin_route(
         Err(resp) => return resp,
     };
 
-    let consent = body.consent_granted.map(|caps| ConsentGrant {
+    // Absent or empty consent is zero consent. Plugins that request capabilities still need an exact grant.
+    let consent = Some(ConsentGrant {
         consented_by: actor_id,
-        granted: caps.into_iter().collect::<BTreeSet<_>>(),
+        granted: body
+            .consent_granted
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
     });
 
     // Validate & authorize the replacement plugin BEFORE mutating Postgres so any
@@ -354,6 +373,10 @@ pub(crate) async fn swap_plugin_route(
                 return plugin_error_response(err);
             }
         };
+
+    if let Err(resp) = check_tax_abi(inspection.kind.as_str(), &inspection.abi_version) {
+        return resp;
+    }
 
     let granted_capabilities: Vec<String> = sandbox
         .granted_capabilities()
@@ -423,6 +446,10 @@ pub(crate) async fn swap_plugin_route(
         }
     }
 
+    if let Err(resp) = check_single_tax_plugin(&mut tx, &new_row.kind).await {
+        let _ = tx.rollback().await;
+        return resp;
+    }
     match tx.insert_installed_plugin(&new_row).await {
         Ok(true) => {}
         Ok(false) => {
@@ -546,6 +573,231 @@ pub(crate) async fn remove_plugin_route(
     (StatusCode::OK, Json(json!({ "removed": id }))).into_response()
 }
 
+/// Tax plugins compute order tax through the JSON ABI, so they must declare abi v2.
+fn check_tax_abi(kind: &str, abi_version: &str) -> Result<(), Response> {
+    if kind == "tax" && abi_version != ABI_VERSION_V2 {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "tax plugins must use abi v2" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+/// Refuses a second tax plugin. Swaps delete the old row before this check runs.
+async fn check_single_tax_plugin<T: PluginPort>(tx: &mut T, kind: &str) -> Result<(), Response> {
+    if kind != "tax" {
+        return Ok(());
+    }
+    match tx.list_installed_plugins().await {
+        Ok(rows) if rows.iter().any(|row| row.kind == "tax") => Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "a tax plugin is already installed; swap it instead" })),
+        )
+            .into_response()),
+        Ok(_) => Ok(()),
+        Err(err) => {
+            error!(error = ?err, "failed to list plugins for tax seam check");
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PluginConfigRequest {
+    pub config: Value,
+}
+
+/// `GET /v1/plugins/{id}/config`: returns the stored configuration for an installed plugin.
+pub(crate) async fn get_plugin_config_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = require_hq_permission(&state, &headers, Permission::PluginRead).await {
+        return resp;
+    }
+    let mut tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            error!(error = ?err, "failed to open transaction for plugin config read");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+    let config = tx.get_plugin_config(&id).await;
+    let _ = tx.rollback().await;
+    match config {
+        Ok(Some(config)) => {
+            (StatusCode::OK, Json(json!({ "id": id, "config": config }))).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("plugin '{id}' not found") })),
+        )
+            .into_response(),
+        Err(err) => {
+            error!(error = ?err, "failed to read plugin config");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// `PUT /v1/plugins/{id}/config`: validates the config with the plugin's own ABI v2 validator
+/// before storing it, and audits the change with a digest of the stored document.
+pub(crate) async fn put_plugin_config_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<PluginConfigRequest>,
+) -> Response {
+    let actor_id = match require_hq_permission(&state, &headers, Permission::PluginManage).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let config_bytes = match serde_json::to_vec(&body.config) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("config is not serializable: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    if config_bytes.len() > MAX_JSON_INPUT_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "config exceeds the size limit" })),
+        )
+            .into_response();
+    }
+
+    let mut tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            error!(error = ?err, "failed to open transaction for plugin config write");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+    let row = match tx.find_installed_plugin(&id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("plugin '{id}' not found") })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            error!(error = ?err, "failed to load plugin for config write");
+            let _ = tx.rollback().await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    if row.abi_version != ABI_VERSION_V2 {
+        let _ = tx.rollback().await;
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "plugin does not accept configuration (abi v1)" })),
+        )
+            .into_response();
+    }
+
+    // The plugin's validator runs in the sandbox on a blocking thread, never on the async runtime.
+    let artifact = row.artifact_bytes.clone();
+    let input = json!({ "config": body.config }).to_string().into_bytes();
+    let verdict = tokio::task::spawn_blocking(move || {
+        call_json_v2(&artifact, V2_VALIDATE_CONFIG_EXPORT, &input)
+    })
+    .await;
+    let output = match verdict {
+        Ok(Ok(bytes)) => serde_json::from_slice::<Value>(&bytes).ok(),
+        Ok(Err(err)) => {
+            warn!(plugin_id = %id, error = %err, "plugin config validator failed to run");
+            let _ = tx.rollback().await;
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "error": format!("config validation did not complete: {err}") })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            error!(error = ?err, "config validation task failed");
+            let _ = tx.rollback().await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let accepted = output
+        .as_ref()
+        .and_then(|value| value.get("ok"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !accepted {
+        let _ = tx.rollback().await;
+        let reason = output
+            .as_ref()
+            .and_then(|value| value.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("plugin rejected the configuration")
+            .to_string();
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
+    match tx.set_plugin_config(&id, &body.config).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = tx.rollback().await;
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(err) => {
+            error!(error = ?err, "failed to store plugin config");
+            let _ = tx.rollback().await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+
+    let actor_str = format!("staff:{actor_id}");
+    let subject_str = format!("plugin:{id}");
+    let payload_bytes = match serde_json::to_vec(&json!({
+        "config_sha256": sha256_hex(&config_bytes),
+    })) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            error!(error = ?err, "failed to serialize plugin.config_update audit payload");
+            let _ = tx.rollback().await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let audit = AuditEvent {
+        actor: &actor_str,
+        action: "plugin.config_update",
+        subject: Some(&subject_str),
+        payload: Some(&payload_bytes),
+    };
+    if let Err(err) = tx.insert_audit(&audit).await {
+        error!(error = ?err, "failed to append plugin.config_update audit");
+        let _ = tx.rollback().await;
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if let Err(err) = tx.commit().await {
+        error!(error = ?err, "failed to commit plugin config transaction");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({ "id": id, "config": body.config })),
+    )
+        .into_response()
+}
+
 async fn record_install_denial(
     state: &AppState,
     actor_id: Uuid,
@@ -642,7 +894,9 @@ fn plugin_error_response(err: PluginError) -> Response {
         | PluginError::InvalidArtifact(_)
         | PluginError::AbiMismatch { .. }
         | PluginError::ChecksumMismatch { .. } => StatusCode::BAD_REQUEST,
-        PluginError::ConsentRequired(_) | PluginError::CapabilityDenied(_) => StatusCode::FORBIDDEN,
+        PluginError::ConsentRequired(_)
+        | PluginError::CapabilityDenied(_)
+        | PluginError::UnrequestedConsent(_) => StatusCode::FORBIDDEN,
         PluginError::FuelExhausted
         | PluginError::MemoryLimitExceeded(_)
         | PluginError::TimeoutExceeded

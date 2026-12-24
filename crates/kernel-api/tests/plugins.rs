@@ -110,10 +110,10 @@ async fn inspect_and_install_enforce_abi_checksum_wasm_consent_conflict_and_audi
     let artifact_b64 = BASE64_STANDARD.encode(&wasm);
     let checksum = sha256_hex(&wasm);
     let manifest = json!({
-        "id": "ecomrust.tax.manual",
-        "name": "Manual Tax",
+        "id": "ecomrust.fulfillment.manual",
+        "name": "Manual Fulfillment",
         "version": "0.1.0",
-        "kind": "tax",
+        "kind": "fulfillment",
         "abi_version": ABI_VERSION,
         "checksum_sha256": checksum,
         "requested_capabilities": ["read_order", "raw_sql", "ambient_network", "read_order"],
@@ -280,13 +280,13 @@ async fn inspect_and_install_enforce_abi_checksum_wasm_consent_conflict_and_audi
     assert_eq!(listed.status, 200);
     let rows: Value = serde_json::from_slice(&listed.body).expect("json");
     assert_eq!(rows.as_array().expect("array").len(), 1);
-    assert_eq!(rows[0]["id"], "ecomrust.tax.manual");
+    assert_eq!(rows[0]["id"], "ecomrust.fulfillment.manual");
     assert_eq!(rows[0]["granted_capabilities"].as_array().unwrap().len(), 3);
 
     // 6. Verify PluginPort find/delete and audit rows (plugin.install + plugin.install_denied)
     let mut tx = store.begin().await.expect("begin");
     let found = tx
-        .find_installed_plugin("ecomrust.tax.manual")
+        .find_installed_plugin("ecomrust.fulfillment.manual")
         .await
         .expect("find")
         .expect("plugin row");
@@ -297,24 +297,25 @@ async fn inspect_and_install_enforce_abi_checksum_wasm_consent_conflict_and_audi
     assert!(
         audits
             .iter()
-            .any(|a| a.action == "plugin.install" && a.subject == "plugin:ecomrust.tax.manual"),
+            .any(|a| a.action == "plugin.install"
+                && a.subject == "plugin:ecomrust.fulfillment.manual"),
         "plugin.install audit row must be recorded"
     );
 
     assert!(
         audits.iter().any(|a| {
-            a.action == "plugin.install_denied" && a.subject == "plugin:ecomrust.tax.manual"
+            a.action == "plugin.install_denied" && a.subject == "plugin:ecomrust.fulfillment.manual"
         }),
         "refused installs must be audited"
     );
 
     assert!(
-        tx.delete_installed_plugin("ecomrust.tax.manual")
+        tx.delete_installed_plugin("ecomrust.fulfillment.manual")
             .await
             .expect("delete")
     );
     assert!(
-        tx.find_installed_plugin("ecomrust.tax.manual")
+        tx.find_installed_plugin("ecomrust.fulfillment.manual")
             .await
             .expect("find after delete")
             .is_none()
