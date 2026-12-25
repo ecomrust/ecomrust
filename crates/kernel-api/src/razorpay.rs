@@ -112,6 +112,64 @@ struct RazorpayPaymentApiResponse {
     status: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct RazorpayRefundApiResponse {
+    id: String,
+}
+
+/// Calls Razorpay `POST /v1/payments/{payment_id}/refund` with an explicit integer
+/// `amount` in paise and `speed: "normal"`. MUST be called outside any DB transaction.
+pub(crate) async fn execute_razorpay_refund(
+    state: &AppState,
+    payment_id: &str,
+    amount_minor: i64,
+    idempotency_key: &str,
+) -> Result<String, Response> {
+    ensure_razorpay_plugin_installed(state).await?;
+    let cfg = require_razorpay_config(state)?;
+    if amount_minor < MIN_INR_MINOR {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "razorpay refund amount must be at least 100 paise (INR 1.00)",
+        ));
+    }
+    let client = build_http_client()?;
+    let receipt: String = idempotency_key.chars().take(40).collect();
+    let payload = json!({
+        "amount": amount_minor,
+        "speed": "normal",
+        "receipt": receipt,
+    });
+    let body = serde_json::to_vec(&payload).map_err(|_| {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to encode razorpay refund request",
+        )
+    })?;
+    let url = format!("{}/v1/payments/{payment_id}/refund", cfg.api_base_url());
+    let resp = client
+        .post(&url)
+        .basic_auth(cfg.key_id(), Some(cfg.key_secret()))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| error_response(StatusCode::BAD_GATEWAY, "razorpay refund request failed"))?;
+    if !resp.status().is_success() {
+        return Err(error_response(
+            StatusCode::BAD_GATEWAY,
+            "razorpay rejected refund request",
+        ));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|_| error_response(StatusCode::BAD_GATEWAY, "razorpay response unreadable"))?;
+    let parsed: RazorpayRefundApiResponse = serde_json::from_slice(&bytes)
+        .map_err(|_| error_response(StatusCode::BAD_GATEWAY, "invalid razorpay refund payload"))?;
+    Ok(parsed.id)
+}
+
 /// Response returned by `POST /v1/store/orders/{id}/payment/razorpay`.
 #[derive(Debug, Serialize)]
 pub(crate) struct CreateRazorpayOrderResponse {
