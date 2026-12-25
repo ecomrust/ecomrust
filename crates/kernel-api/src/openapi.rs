@@ -352,6 +352,16 @@ fn guest_checkout_paths() -> Value {
             "get": {
                 "summary": "Read a placed guest order confirmation. This read needs no staff session. Send the shopper email in the x-ecom-guest-email header; a missing or mismatched email, staff order, or unknown id returns 404."
             }
+        },
+        "/v1/store/orders/{id}/payment/razorpay": {
+            "post": {
+                "summary": "Create or idempotently return a Razorpay test-mode order for a pending INR guest order. Requires x-ecom-guest-email matching the order, the installed razorpay payment plugin with http_outbound consent, and RAZORPAY_* test-mode env config."
+            }
+        },
+        "/v1/store/orders/{id}/payment/razorpay/confirm": {
+            "post": {
+                "summary": "Verify a Razorpay checkout signature, cross-check the captured payment amount and currency against the order, and finalize the order as paid atomically."
+            }
         }
     })
 }
@@ -364,6 +374,9 @@ fn webhook_paths() -> Value {
         },
         "/v1/webhooks/{id}/disable": {
             "post": { "summary": "Disable a headquarters webhook endpoint" }
+        },
+        "/v1/webhooks/razorpay": {
+            "post": { "summary": "Inbound Razorpay webhook endpoint. Verifies X-Razorpay-Signature over the raw request body in constant time and deduplicates events by X-Razorpay-Event-Id." }
         }
     })
 }

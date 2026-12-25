@@ -4,7 +4,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -33,12 +33,18 @@ const TEST_WEBHOOK_SECRET: &str = "fake_webhook_secret_for_ci_only";
 #[derive(Clone)]
 struct FakeRazorpayState {
     order_create_calls: Arc<AtomicUsize>,
+    refund_calls: Arc<AtomicUsize>,
+    fail_refund: Arc<AtomicBool>,
+    last_refund_amount: Arc<std::sync::Mutex<Option<i64>>>,
     override_payment_amount: Arc<std::sync::Mutex<Option<i64>>>,
 }
 
 async fn spawn_fake_razorpay() -> (String, FakeRazorpayState) {
     let state = FakeRazorpayState {
         order_create_calls: Arc::new(AtomicUsize::new(0)),
+        refund_calls: Arc::new(AtomicUsize::new(0)),
+        fail_refund: Arc::new(AtomicBool::new(false)),
+        last_refund_amount: Arc::new(std::sync::Mutex::new(None)),
         override_payment_amount: Arc::new(std::sync::Mutex::new(None)),
     };
     let app = Router::new()
@@ -86,6 +92,42 @@ async fn spawn_fake_razorpay() -> (String, FakeRazorpayState) {
                             "amount": amount,
                             "currency": "INR",
                             "status": "captured"
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/v1/payments/{id}/refund",
+            post(
+                |State(st): State<FakeRazorpayState>,
+                 Path(_pay_id): Path<String>,
+                 headers: HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    if !headers.contains_key("authorization") {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "no auth"})));
+                    }
+                    let Some(amount) = body["amount"].as_i64() else {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": "explicit amount required"})),
+                        );
+                    };
+                    *st.last_refund_amount.lock().unwrap() = Some(amount);
+                    let n = st.refund_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if st.fail_refund.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(json!({"error": "simulated gateway failure"})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": format!("rfnd_fake_{n:04}"),
+                            "entity": "refund",
+                            "amount": amount,
+                            "status": "processed"
                         })),
                     )
                 },
@@ -491,4 +533,171 @@ async fn razorpay_webhook_verifies_raw_body_and_deduplicates() {
     let order2 = tx2.get_order(order_id).await.unwrap().unwrap();
     assert_eq!(order2.state, "paid");
     tx2.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn razorpay_capped_refund_and_failure_releases_cap() {
+    use common::{oneshot_bootstrap, session_cookie};
+    use storage_contract::PaymentPort;
+
+    let (store, _schema) = migrated_store().await;
+    let order_id = seed_guest_inr_order(&store).await;
+    install_razorpay_plugin(&store).await;
+    let (base_url, fake_state) = spawn_fake_razorpay().await;
+
+    // Seed inventory level for restock verification and look up line_id + warehouse/product.
+    let (line_id, warehouse_id, product_id) = {
+        let mut tx = store.begin().await.unwrap();
+        let lines = tx.list_order_lines(order_id).await.unwrap();
+        let line = &lines[0];
+        tx.set_inventory_on_hand(line.warehouse_id, line.product_id, 5)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        (line.id, line.warehouse_id, line.product_id)
+    };
+
+    // Bootstrap HQ staff user with order.write permission.
+    let hq_email = format!("hq-rzp-{}@example.test", Uuid::now_v7().simple());
+    let password = "correct-horse-battery-staple";
+    let opened = oneshot_bootstrap(
+        &store,
+        "POST",
+        "/v1/vendors/placeholder/employees",
+        Some(
+            &json!({
+                "email": hq_email,
+                "password": password,
+                "scope": "hq",
+                "permissions": ["order.read", "order.write"],
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(opened.status, StatusCode::CREATED);
+
+    let rzp_cfg = RazorpayConfig::from_values(
+        Some(TEST_KEY_ID.to_owned()),
+        Some(TEST_KEY_SECRET.to_owned()),
+        Some(TEST_WEBHOOK_SECRET.to_owned()),
+        Some(base_url),
+    )
+    .unwrap()
+    .unwrap();
+    let app = router(AppState::new(store.clone()).with_razorpay(Some(rzp_cfg)));
+
+    // Sign in HQ user to get session cookie.
+    let login_req = Request::builder()
+        .method("POST")
+        .uri("/v1/session")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            json!({ "email": hq_email, "password": password }).to_string(),
+        ))
+        .unwrap();
+    let login_resp = app.clone().oneshot(login_req).await.unwrap();
+    assert_eq!(login_resp.status(), StatusCode::NO_CONTENT);
+    let cookie = session_cookie(
+        login_resp
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    );
+
+    // Create Razorpay order & confirm payment so order is `paid` with payment_provider = "razorpay".
+    let create_uri = format!("/v1/store/orders/{order_id}/payment/razorpay");
+    let confirm_uri = format!("/v1/store/orders/{order_id}/payment/razorpay/confirm");
+    let (st, _) = post_guest(&app, &create_uri, "shopper@example.test", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let sig = sign_checkout("order_fake_0001", "pay_fake_0001");
+    let (st, _) = post_guest(
+        &app,
+        &confirm_uri,
+        "shopper@example.test",
+        Some(json!({
+            "razorpay_order_id": "order_fake_0001",
+            "razorpay_payment_id": "pay_fake_0001",
+            "razorpay_signature": sig,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Simulate Razorpay refund failure -> returns 502, leaves stock=5, refunded_minor=0, pending=0.
+    fake_state.fail_refund.store(true, Ordering::SeqCst);
+    let return_uri = format!("/v1/orders/{order_id}/returns");
+    let fail_req = Request::builder()
+        .method("POST")
+        .uri(&return_uri)
+        .header("content-type", "application/json")
+        .header("cookie", &cookie)
+        .body(axum::body::Body::from(
+            json!({
+                "line_id": line_id,
+                "idempotency_key": "ret-fail-1",
+                "return_ref": "RMA-FAIL-1",
+                "refund_minor": 50000,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let fail_resp = app.clone().oneshot(fail_req).await.unwrap();
+    assert_eq!(fail_resp.status(), StatusCode::BAD_GATEWAY);
+
+    {
+        let mut tx = store.begin().await.unwrap();
+        let ord = tx.get_order(order_id).await.unwrap().unwrap();
+        assert_eq!(ord.refunded_minor, 0);
+        assert_eq!(tx.sum_pending_refund_intents(order_id).await.unwrap(), 0);
+        let inv = tx
+            .get_inventory_level(warehouse_id, product_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv.on_hand, 5);
+        tx.commit().await.unwrap();
+    }
+
+    // 2. Retry refund with fake succeeding -> 201, explicit amount 50000 sent, restocked to 6, refund_ref stored.
+    fake_state.fail_refund.store(false, Ordering::SeqCst);
+    let ok_req = Request::builder()
+        .method("POST")
+        .uri(&return_uri)
+        .header("content-type", "application/json")
+        .header("cookie", &cookie)
+        .body(axum::body::Body::from(
+            json!({
+                "line_id": line_id,
+                "idempotency_key": "ret-ok-2",
+                "return_ref": "RMA-OK-2",
+                "refund_minor": 50000,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let ok_resp = app.clone().oneshot(ok_req).await.unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(*fake_state.last_refund_amount.lock().unwrap(), Some(50000));
+
+    {
+        let mut tx = store.begin().await.unwrap();
+        let ord = tx.get_order(order_id).await.unwrap().unwrap();
+        assert_eq!(ord.refunded_minor, 50000);
+        let ret = tx
+            .find_order_return_by_line(line_id)
+            .await
+            .unwrap()
+            .expect("return row must exist");
+        assert_eq!(ret.refund_ref.as_deref(), Some("rfnd_fake_0002"));
+        let inv = tx
+            .get_inventory_level(warehouse_id, product_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv.on_hand, 6);
+        tx.commit().await.unwrap();
+    }
 }

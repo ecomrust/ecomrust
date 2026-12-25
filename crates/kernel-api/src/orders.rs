@@ -1771,6 +1771,10 @@ pub async fn return_line_route(
             Ok(t) => t,
             Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
+        if let Err(e) = tx.lock_order(current.id).await {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
         if let Err(e) = tx
             .complete_refund_intent(intent_id, "succeeded", Some(&rzp_refund_id))
             .await

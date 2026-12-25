@@ -234,6 +234,7 @@ pub fn router(state: AppState) -> Router {
             COOKIE,
             HeaderName::from_static("x-ecom-bootstrap"),
             HeaderName::from_static("x-ecom-guest-email"),
+            HeaderName::from_static("x-razorpay-signature"),
         ]))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
