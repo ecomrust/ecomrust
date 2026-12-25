@@ -57,6 +57,13 @@ pub(crate) struct ShopperOrderLineView {
     quantity: i64,
     unit_price_minor: i64,
     line_subtotal_minor: i64,
+    tax_minor: i64,
+    cgst_minor: i64,
+    sgst_minor: i64,
+    utgst_minor: i64,
+    igst_minor: i64,
+    hsn_code: Option<String>,
+    tax_rate_bps: i32,
 }
 
 impl From<OrderLineRow> for ShopperOrderLineView {
@@ -67,6 +74,13 @@ impl From<OrderLineRow> for ShopperOrderLineView {
             quantity: line.quantity,
             unit_price_minor: line.unit_price_minor,
             line_subtotal_minor: line.line_subtotal_minor,
+            tax_minor: line.tax_minor,
+            cgst_minor: line.cgst_minor,
+            sgst_minor: line.sgst_minor,
+            utgst_minor: line.utgst_minor,
+            igst_minor: line.igst_minor,
+            hsn_code: line.hsn_code,
+            tax_rate_bps: line.tax_rate_bps,
         }
     }
 }
@@ -82,7 +96,10 @@ pub(crate) struct ShopperOrderView {
     subtotal_minor: i64,
     tax_minor: i64,
     tax_bps: i32,
+    tax_lines: serde_json::Value,
     total_minor: i64,
+    ship_to_state_code: Option<String>,
+    tax_provider: Option<String>,
     lines: Vec<ShopperOrderLineView>,
 }
 
@@ -97,7 +114,10 @@ impl ShopperOrderView {
             subtotal_minor: order.subtotal_minor,
             tax_minor: order.tax_minor,
             tax_bps: order.tax_bps,
+            tax_lines: order.tax_lines,
             total_minor: order.total_minor,
+            ship_to_state_code: order.ship_to_state_code,
+            tax_provider: order.tax_provider,
             lines: lines.into_iter().map(ShopperOrderLineView::from).collect(),
         }
     }

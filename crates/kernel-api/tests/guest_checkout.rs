@@ -189,7 +189,10 @@ fn assert_shopper_order_keys(body: &Value) {
         "subtotal_minor",
         "tax_minor",
         "tax_bps",
+        "tax_lines",
         "total_minor",
+        "ship_to_state_code",
+        "tax_provider",
         "lines",
     ]
     .into_iter()
@@ -203,6 +206,13 @@ fn assert_shopper_order_keys(body: &Value) {
         "quantity",
         "unit_price_minor",
         "line_subtotal_minor",
+        "tax_minor",
+        "cgst_minor",
+        "sgst_minor",
+        "utgst_minor",
+        "igst_minor",
+        "hsn_code",
+        "tax_rate_bps",
     ]
     .into_iter()
     .collect();
