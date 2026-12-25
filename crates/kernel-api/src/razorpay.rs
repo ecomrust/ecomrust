@@ -7,14 +7,17 @@
 use std::time::Duration;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use sha2::Sha256;
-use storage_contract::{AuditEvent, OrderOutboxPort, PaymentPort, StoragePort, StorageTx};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use storage_contract::{
+    AuditEvent, NewInboundWebhookEvent, OrderOutboxPort, PaymentPort, StoragePort, StorageTx,
+};
 use uuid::Uuid;
 
 use crate::checkout::GUEST_EMAIL_HEADER;
@@ -521,4 +524,189 @@ pub(crate) async fn confirm_razorpay_payment_route(
             )
         }
     }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `POST /v1/webhooks/razorpay`
+///
+/// Verifies `X-Razorpay-Signature` over the raw unparsed request body in constant time,
+/// deduplicates by `X-Razorpay-Event-Id` inside a single Postgres transaction, and
+/// applies monotonic order transitions via `finalize_paid_order`.
+pub(crate) async fn razorpay_webhook_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Response {
+    if let Err(resp) = ensure_razorpay_plugin_installed(&state).await {
+        return resp;
+    }
+    let cfg = match require_razorpay_config(&state) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    let Some(sig) = headers
+        .get("x-razorpay-signature")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return error_response(StatusCode::UNAUTHORIZED, "missing x-razorpay-signature");
+    };
+    if !verify_webhook_signature(cfg.webhook_secret(), &raw_body, sig) {
+        return error_response(StatusCode::UNAUTHORIZED, "invalid x-razorpay-signature");
+    }
+
+    let payload: Value = match serde_json::from_slice(&raw_body) {
+        Ok(v) => v,
+        Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid webhook json"),
+    };
+    let event_type = payload["event"].as_str().unwrap_or("unknown").to_owned();
+    let payload_hash = sha256_hex(&raw_body);
+    let event_id = headers
+        .get("x-razorpay-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| payload_hash.clone());
+
+    let mut tx = match state.store().begin().await {
+        Ok(tx) => tx,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+
+    let is_new = match tx
+        .record_inbound_webhook_event(&NewInboundWebhookEvent {
+            id: Uuid::now_v7(),
+            provider: RAZORPAY_PROVIDER,
+            event_id: &event_id,
+            event_type: &event_type,
+            payload_sha256: &payload_hash,
+        })
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
+    if !is_new {
+        let _ = tx.commit().await;
+        return (StatusCode::OK, Json(json!({ "status": "duplicate" }))).into_response();
+    }
+
+    if matches!(event_type.as_str(), "payment.captured" | "order.paid") {
+        let payment_entity = &payload["payload"]["payment"]["entity"];
+        let payment_id = payment_entity["id"].as_str().unwrap_or_default();
+        let rzp_order_id = payment_entity["order_id"]
+            .as_str()
+            .or_else(|| payload["payload"]["order"]["entity"]["id"].as_str())
+            .unwrap_or_default();
+        let amount = payment_entity["amount"].as_i64().unwrap_or(-1);
+        let currency = payment_entity["currency"].as_str().unwrap_or_default();
+
+        let order = match tx
+            .find_order_by_provider_order_id(RAZORPAY_PROVIDER, rzp_order_id)
+            .await
+        {
+            Ok(Some(o)) => o,
+            Ok(None) => {
+                let _ = tx
+                    .update_inbound_webhook_status(
+                        RAZORPAY_PROVIDER,
+                        &event_id,
+                        "ignored",
+                        None,
+                        Some(payment_id),
+                    )
+                    .await;
+                let _ = tx.commit().await;
+                return (StatusCode::OK, Json(json!({ "status": "ignored" }))).into_response();
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
+        };
+
+        if amount != order.total_minor || currency != order.currency || payment_id.is_empty() {
+            let subject = order.id.to_string();
+            let audit_bytes = serde_json::to_vec(&json!({
+                "event_id": event_id,
+                "expected_amount_minor": order.total_minor,
+                "actual_amount_minor": amount,
+                "expected_currency": order.currency,
+                "actual_currency": currency,
+            }))
+            .unwrap_or_default();
+            let _ = tx
+                .insert_audit(&AuditEvent {
+                    actor: "webhook:razorpay",
+                    action: "payment.razorpay_webhook_mismatch",
+                    subject: Some(&subject),
+                    payload: Some(&audit_bytes),
+                })
+                .await;
+            let _ = tx
+                .update_inbound_webhook_status(
+                    RAZORPAY_PROVIDER,
+                    &event_id,
+                    "mismatch",
+                    Some(order.id),
+                    Some(payment_id),
+                )
+                .await;
+            if let Err(e) = tx.commit().await {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
+            return (StatusCode::OK, Json(json!({ "status": "mismatch" }))).into_response();
+        }
+
+        let outcome =
+            match finalize_paid_order(&mut tx, order.id, payment_id, "webhook:razorpay").await {
+                Ok(o) => o,
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+                }
+            };
+        let final_status = match outcome {
+            FinalizePaidOutcome::Paid(_) | FinalizePaidOutcome::AlreadyPaid(_) => "processed",
+            FinalizePaidOutcome::NotFound | FinalizePaidOutcome::InvalidState(_) => "mismatch",
+        };
+        if let Err(e) = tx
+            .update_inbound_webhook_status(
+                RAZORPAY_PROVIDER,
+                &event_id,
+                final_status,
+                Some(order.id),
+                Some(payment_id),
+            )
+            .await
+        {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+        if let Err(e) = tx.commit().await {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+        return (StatusCode::OK, Json(json!({ "status": final_status }))).into_response();
+    }
+
+    // Other events (payment.authorized, payment.failed, refund.*) never downgrade a paid order.
+    if let Err(e) = tx
+        .update_inbound_webhook_status(RAZORPAY_PROVIDER, &event_id, "ignored", None, None)
+        .await
+    {
+        let _ = tx.rollback().await;
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    if let Err(e) = tx.commit().await {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    (StatusCode::OK, Json(json!({ "status": "ignored" }))).into_response()
 }

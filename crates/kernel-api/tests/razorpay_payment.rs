@@ -364,3 +364,131 @@ async fn razorpay_order_create_and_confirm_end_to_end() {
     assert_eq!(body_repeat["state"], "paid");
     assert_eq!(body_repeat["payment_ref"], "pay_fake_0001");
 }
+
+fn sign_webhook(raw_body: &[u8]) -> String {
+    let mut mac = HmacSha256::new_from_slice(TEST_WEBHOOK_SECRET.as_bytes()).unwrap();
+    mac.update(raw_body);
+    let bytes = mac.finalize().into_bytes();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn post_webhook(
+    app: &Router,
+    raw_body: &str,
+    signature: Option<&str>,
+    event_id: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/v1/webhooks/razorpay")
+        .header("content-type", "application/json");
+    if let Some(sig) = signature {
+        builder = builder.header("x-razorpay-signature", sig);
+    }
+    if let Some(eid) = event_id {
+        builder = builder.header("x-razorpay-event-id", eid);
+    }
+    let req = builder
+        .body(axum::body::Body::from(raw_body.to_owned()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+    (status, json)
+}
+
+#[tokio::test]
+async fn razorpay_webhook_verifies_raw_body_and_deduplicates() {
+    let (store, _schema) = migrated_store().await;
+    let order_id = seed_guest_inr_order(&store).await;
+    install_razorpay_plugin(&store).await;
+    let (base_url, _fake_state) = spawn_fake_razorpay().await;
+
+    let rzp_cfg = RazorpayConfig::from_values(
+        Some(TEST_KEY_ID.to_owned()),
+        Some(TEST_KEY_SECRET.to_owned()),
+        Some(TEST_WEBHOOK_SECRET.to_owned()),
+        Some(base_url),
+    )
+    .unwrap()
+    .unwrap();
+    let app = router(AppState::new(store.clone()).with_razorpay(Some(rzp_cfg)));
+
+    // Create Razorpay order so provider_order_id = "order_fake_0001" is bound.
+    let create_uri = format!("/v1/store/orders/{order_id}/payment/razorpay");
+    let (st, _) = post_guest(&app, &create_uri, "shopper@example.test", None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let captured_body = json!({
+        "event": "payment.captured",
+        "payload": {
+            "payment": {
+                "entity": {
+                    "id": "pay_wh_0001",
+                    "order_id": "order_fake_0001",
+                    "amount": 50000,
+                    "currency": "INR",
+                    "status": "captured"
+                }
+            }
+        }
+    })
+    .to_string();
+    let valid_sig = sign_webhook(captured_body.as_bytes());
+
+    // 1. Missing or invalid signature -> 401.
+    let (st, _) = post_webhook(&app, &captured_body, None, Some("evt_1")).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = post_webhook(&app, &captured_body, Some(&"0".repeat(64)), Some("evt_1")).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 2. Whitespace-mutated raw body fails signature check -> 401.
+    let mutated_body = format!("{captured_body} ");
+    let (st, _) = post_webhook(&app, &mutated_body, Some(&valid_sig), Some("evt_1")).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 3. Valid payment.captured webhook marks order paid.
+    let (st, body) = post_webhook(&app, &captured_body, Some(&valid_sig), Some("evt_1")).await;
+    assert_eq!(st, StatusCode::OK, "body={body}");
+    assert_eq!(body["status"], "processed");
+
+    // Verify order is now paid in Postgres.
+    let mut tx = store.begin().await.unwrap();
+    let order = tx.get_order(order_id).await.unwrap().unwrap();
+    assert_eq!(order.state, "paid");
+    assert_eq!(order.payment_ref.as_deref(), Some("pay_wh_0001"));
+    tx.commit().await.unwrap();
+
+    // 4. Duplicate event ID returns 200 duplicate.
+    let (st, body_dup) = post_webhook(&app, &captured_body, Some(&valid_sig), Some("evt_1")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body_dup["status"], "duplicate");
+
+    // 5. Out-of-order payment.authorized after payment.captured returns 200 and keeps paid.
+    let auth_body = json!({
+        "event": "payment.authorized",
+        "payload": {
+            "payment": {
+                "entity": {
+                    "id": "pay_wh_0001",
+                    "order_id": "order_fake_0001",
+                    "amount": 50000,
+                    "currency": "INR",
+                    "status": "authorized"
+                }
+            }
+        }
+    })
+    .to_string();
+    let auth_sig = sign_webhook(auth_body.as_bytes());
+    let (st, _) = post_webhook(&app, &auth_body, Some(&auth_sig), Some("evt_2")).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let mut tx2 = store.begin().await.unwrap();
+    let order2 = tx2.get_order(order_id).await.unwrap().unwrap();
+    assert_eq!(order2.state, "paid");
+    tx2.commit().await.unwrap();
+}

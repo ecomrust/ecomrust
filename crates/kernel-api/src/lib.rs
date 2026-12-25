@@ -115,6 +115,10 @@ pub fn router(state: AppState) -> Router {
             post(razorpay::confirm_razorpay_payment_route),
         )
         .route(
+            "/v1/webhooks/razorpay",
+            post(razorpay::razorpay_webhook_route),
+        )
+        .route(
             "/v1/products",
             post(catalog::create_product_route).get(catalog::list_products_route),
         )
