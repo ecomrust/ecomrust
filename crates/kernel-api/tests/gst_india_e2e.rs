@@ -243,6 +243,12 @@ async fn india_gst_wasm_plugin_installs_configures_and_taxes_guest_checkouts() {
     assert_eq!(intra_json["subtotal_minor"], 1000);
     assert_eq!(intra_json["tax_minor"], 120);
     assert_eq!(intra_json["total_minor"], 1120);
+    assert_eq!(intra_json["ship_to_state_code"], "27");
+    assert_eq!(intra_json["tax_provider"], "ecomrust.tax.india-gst");
+    assert_eq!(intra_json["lines"][0]["cgst_minor"], 60);
+    assert_eq!(intra_json["lines"][0]["sgst_minor"], 60);
+    assert_eq!(intra_json["lines"][0]["hsn_code"], "6109");
+    assert_eq!(intra_json["lines"][0]["tax_rate_bps"], 1200);
     let intra_order_id: Uuid = intra_json["id"].as_str().unwrap().parse().unwrap();
 
     // Verify per-line CGST/SGST snapshot persisted in Postgres.

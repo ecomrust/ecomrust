@@ -84,6 +84,7 @@ pub(crate) struct ProductView {
     currency: String,
     price_minor: i64,
     active: bool,
+    tax_code: Option<String>,
     variants: Vec<ProductVariantView>,
 }
 
@@ -97,6 +98,7 @@ impl ProductView {
             currency: r.currency,
             price_minor: r.price_minor,
             active: r.active,
+            tax_code: r.tax_code,
             variants: variants.into_iter().map(ProductVariantView::from).collect(),
         }
     }
@@ -118,6 +120,7 @@ pub(crate) struct WarehouseView {
     vendor_id: Uuid,
     code: String,
     name: String,
+    state_code: Option<String>,
 }
 
 impl From<WarehouseRow> for WarehouseView {
@@ -127,6 +130,7 @@ impl From<WarehouseRow> for WarehouseView {
             vendor_id: r.vendor_id,
             code: r.code,
             name: r.name,
+            state_code: r.state_code,
         }
     }
 }

@@ -174,6 +174,10 @@ pub struct OrderResponse {
     pub returns: Option<Vec<OrderReturnResponse>>,
     /// Normalized shopper email for guest-checkout orders; `null` for staff-created orders.
     pub guest_email: Option<String>,
+    /// Optional destination two-digit state code used by tax plugins.
+    pub ship_to_state_code: Option<String>,
+    /// Tax provider identifier (`null` when manual fallback was used).
+    pub tax_provider: Option<String>,
 }
 
 /// Return JSON DTO.
@@ -231,6 +235,24 @@ pub struct OrderLineResponse {
     pub fulfillment_ref: Option<String>,
     /// Time the line was marked fulfilled, as RFC 3339.
     pub fulfilled_at: Option<String>,
+    /// Allocated order discount on this line in minor units.
+    pub discount_minor: i64,
+    /// Total tax on this line in minor units.
+    pub tax_minor: i64,
+    /// Central GST component in minor units.
+    pub cgst_minor: i64,
+    /// State GST component in minor units.
+    pub sgst_minor: i64,
+    /// Union Territory GST component in minor units.
+    pub utgst_minor: i64,
+    /// Integrated GST component in minor units.
+    pub igst_minor: i64,
+    /// HSN/SAC code snapshot used for this line.
+    pub hsn_code: Option<String>,
+    /// Tax rate in basis points snapshot used for this line.
+    pub tax_rate_bps: i32,
+    /// Tax provider identifier for this line (`null` for manual fallback).
+    pub tax_provider: Option<String>,
 }
 
 impl From<OrderLineRow> for OrderLineResponse {
@@ -249,6 +271,15 @@ impl From<OrderLineRow> for OrderLineResponse {
             fulfilled_at: r
                 .fulfilled_at
                 .map(|at| at.format(&Rfc3339).unwrap_or_default()),
+            discount_minor: r.discount_minor,
+            tax_minor: r.tax_minor,
+            cgst_minor: r.cgst_minor,
+            sgst_minor: r.sgst_minor,
+            utgst_minor: r.utgst_minor,
+            igst_minor: r.igst_minor,
+            hsn_code: r.hsn_code,
+            tax_rate_bps: r.tax_rate_bps,
+            tax_provider: r.tax_provider,
         }
     }
 }
@@ -280,6 +311,8 @@ impl From<OrderRow> for OrderResponse {
             refunded_minor: r.refunded_minor,
             returns: None,
             guest_email: r.guest_email,
+            ship_to_state_code: r.ship_to_state_code,
+            tax_provider: r.tax_provider,
         }
     }
 }
