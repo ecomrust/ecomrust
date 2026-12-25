@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [active-dev, main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18.7-alpine
+        env:
+          POSTGRES_USER: ecomrust_ci
+          POSTGRES_PASSWORD: ecomrust_ci_password
+          POSTGRES_DB: ecomrust_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U ecomrust_ci -d ecomrust_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgres://ecomrust_ci:ecomrust_ci_password@127.0.0.1:5432/ecomrust_ci
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build India GST Wasm plugin
+        run: cargo build --release --locked -p gst-india --target wasm32-unknown-unknown
+
+      - name: Test India GST plugin (native)
+        run: cargo test --locked -p gst-india
+
+      - name: Test workspace against PostgreSQL
+        run: cargo test --workspace --locked -- --test-threads=1
