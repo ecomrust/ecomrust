@@ -594,6 +594,8 @@ pub async fn create_order_route(
         guest_email: None,
         ship_to_state_code,
         tax_provider: tax_outcome.tax_provider,
+        payment_provider: None,
+        provider_order_id: None,
     };
 
     let created = match tx.create_order(&order_row).await {
@@ -1693,20 +1695,107 @@ pub async fn return_line_route(
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     }
+    let mut tx = tx;
+    let mut razorpay_refund_ref: Option<String> = None;
     if refund_minor > 0
-        && current
+        && current.payment_provider.as_deref() == Some(crate::razorpay::RAZORPAY_PROVIDER)
+    {
+        use storage_contract::{NewPaymentRefundIntent, PaymentPort};
+        let pending = match tx.sum_pending_refund_intents(current.id).await {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            }
+        };
+        if current
+            .refunded_minor
+            .checked_add(pending)
+            .and_then(|s| s.checked_add(refund_minor))
+            .is_none_or(|sum| sum > current.total_minor)
+        {
+            let _ = tx.rollback().await;
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "refund exceeds the remaining captured amount",
+            );
+        }
+        let Some(payment_ref) = current.payment_ref.clone() else {
+            let _ = tx.rollback().await;
+            return error_response(
+                StatusCode::CONFLICT,
+                "order has no razorpay payment_ref to refund",
+            );
+        };
+        let intent_id = Uuid::now_v7();
+        if let Err(e) = tx
+            .insert_refund_intent(&NewPaymentRefundIntent {
+                id: intent_id,
+                order_id: current.id,
+                line_id: line.id,
+                provider: crate::razorpay::RAZORPAY_PROVIDER,
+                idempotency_key,
+                amount_minor: refund_minor,
+            })
+            .await
+        {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::CONFLICT, &e.to_string());
+        }
+        if let Err(e) = tx.commit().await {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+
+        // Outbound Razorpay HTTP refund strictly outside any Postgres transaction.
+        let rzp_refund_id = match crate::razorpay::execute_razorpay_refund(
+            &state,
+            &payment_ref,
+            refund_minor,
+            idempotency_key,
+        )
+        .await
+        {
+            Ok(rid) => rid,
+            Err(resp) => {
+                if let Ok(mut fail_tx) = state.store().begin().await {
+                    let _ = fail_tx
+                        .complete_refund_intent(intent_id, "failed", None)
+                        .await;
+                    let _ = fail_tx.commit().await;
+                }
+                return resp;
+            }
+        };
+
+        tx = match state.store().begin().await {
+            Ok(t) => t,
+            Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        };
+        if let Err(e) = tx.lock_order(current.id).await {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+        if let Err(e) = tx
+            .complete_refund_intent(intent_id, "succeeded", Some(&rzp_refund_id))
+            .await
+        {
+            let _ = tx.rollback().await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+        razorpay_refund_ref = Some(rzp_refund_id);
+    } else if refund_minor > 0 {
+        if current
             .refunded_minor
             .checked_add(refund_minor)
             .is_none_or(|sum| sum > current.total_minor)
-    {
-        let _ = tx.rollback().await;
-        return error_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "refund exceeds the remaining captured amount",
-        );
-    }
-    if refund_minor > 0
-        && let Err(response) = crate::payment::plugin_payment_ref(
+        {
+            let _ = tx.rollback().await;
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "refund exceeds the remaining captured amount",
+            );
+        }
+        if let Err(response) = crate::payment::plugin_payment_ref(
             &state,
             "refund",
             &current,
@@ -1714,9 +1803,10 @@ pub async fn return_line_route(
             Some(idempotency_key),
         )
         .await
-    {
-        let _ = tx.rollback().await;
-        return response;
+        {
+            let _ = tx.rollback().await;
+            return response;
+        }
     }
 
     let warehouse_id = line.warehouse_id;
@@ -1743,6 +1833,7 @@ pub async fn return_line_route(
         order_id: current.id,
         line_id,
         return_ref: return_ref.clone(),
+        refund_ref: razorpay_refund_ref,
         refund_minor,
         idempotency_key: idempotency_key.to_owned(),
     };

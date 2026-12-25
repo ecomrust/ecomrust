@@ -408,6 +408,8 @@ pub async fn create_draft_route(
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
         tax_provider: None,
+        payment_provider: None,
+        provider_order_id: None,
     };
     let created = match tx.create_order(&row).await {
         Ok(existing) if existing.id != row.id => {

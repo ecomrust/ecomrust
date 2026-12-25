@@ -28,12 +28,13 @@ mod orders;
 mod payment;
 mod plugins;
 mod promotions;
+mod razorpay;
 mod session;
 mod store;
 mod tax;
 mod webhooks;
 
-pub use config::{Config, ConfigError};
+pub use config::{Config, ConfigError, RazorpayConfig};
 pub use health::{AppState, HealthStatus, health};
 pub use notify::{DispatchReport, dispatch_outbox, run_outbox_worker};
 
@@ -104,6 +105,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/store/orders/{id}",
             get(checkout::get_guest_order_route),
+        )
+        .route(
+            "/v1/store/orders/{id}/payment/razorpay",
+            post(razorpay::create_razorpay_order_route),
+        )
+        .route(
+            "/v1/store/orders/{id}/payment/razorpay/confirm",
+            post(razorpay::confirm_razorpay_payment_route),
+        )
+        .route(
+            "/v1/webhooks/razorpay",
+            post(razorpay::razorpay_webhook_route),
         )
         .route(
             "/v1/products",
@@ -221,6 +234,7 @@ pub fn router(state: AppState) -> Router {
             COOKIE,
             HeaderName::from_static("x-ecom-bootstrap"),
             HeaderName::from_static("x-ecom-guest-email"),
+            HeaderName::from_static("x-razorpay-signature"),
         ]))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -242,7 +256,8 @@ pub async fn build_app(config: &Config) -> Result<Router, anyhow::Error> {
         AppState::new(store)
             .with_secure_session_cookie(config.session_cookie_secure())
             .with_bootstrap_token(config.bootstrap_token().map(str::to_owned))
-            .with_media_dir(config.media_dir().map(std::path::Path::to_path_buf)),
+            .with_media_dir(config.media_dir().map(std::path::Path::to_path_buf))
+            .with_razorpay(config.razorpay().cloned()),
     ))
 }
 

@@ -21,14 +21,16 @@ fn map_outbox(row: sqlx::postgres::PgRow) -> OutboxEventRow {
 
 /// Shared order projection. Every SELECT and RETURNING clause uses this list so
 /// `map_order` always sees the same columns.
-const ORDER_COLUMNS: &str = "id, vendor_id, warehouse_id, product_id, quantity, currency, \
+pub(crate) const ORDER_COLUMNS: &str = "id, vendor_id, warehouse_id, product_id, quantity, currency, \
      subtotal_minor, tax_minor, tax_lines, total_minor, reservation_id, state, \
      payment_ref, fulfillment_ref, idempotency_key, \
      authorize_idempotency_key, pay_idempotency_key, fulfill_idempotency_key, \
      tax_bps, place_idempotency_key, promotion_id, discount_minor, shipping_minor, \
-     shipping_quote_id, refunded_minor, guest_email, ship_to_state_code, tax_provider";
+     shipping_quote_id, refunded_minor, guest_email, ship_to_state_code, tax_provider, \
+     payment_provider, provider_order_id";
 
-const RETURN_COLUMNS: &str = "id, order_id, line_id, return_ref, refund_minor, idempotency_key";
+const RETURN_COLUMNS: &str =
+    "id, order_id, line_id, return_ref, refund_ref, refund_minor, idempotency_key";
 
 /// Shared order line projection.
 const LINE_COLUMNS: &str = "id, order_id, product_id, variant_id, warehouse_id, quantity, \
@@ -36,7 +38,7 @@ const LINE_COLUMNS: &str = "id, order_id, product_id, variant_id, warehouse_id, 
      fulfillment_ref, fulfilled_at, discount_minor, tax_minor, cgst_minor, sgst_minor, \
      utgst_minor, igst_minor, hsn_code, tax_rate_bps, tax_provider";
 
-fn map_order(r: &sqlx::postgres::PgRow) -> OrderRow {
+pub(crate) fn map_order(r: &sqlx::postgres::PgRow) -> OrderRow {
     OrderRow {
         id: r.get("id"),
         vendor_id: r.get("vendor_id"),
@@ -66,6 +68,8 @@ fn map_order(r: &sqlx::postgres::PgRow) -> OrderRow {
         guest_email: r.get("guest_email"),
         ship_to_state_code: r.get("ship_to_state_code"),
         tax_provider: r.get("tax_provider"),
+        payment_provider: r.get("payment_provider"),
+        provider_order_id: r.get("provider_order_id"),
     }
 }
 
@@ -75,6 +79,7 @@ fn map_return(r: &sqlx::postgres::PgRow) -> OrderReturnRow {
         order_id: r.get("order_id"),
         line_id: r.get("line_id"),
         return_ref: r.get("return_ref"),
+        refund_ref: r.get("refund_ref"),
         refund_minor: r.get("refund_minor"),
         idempotency_key: r.get("idempotency_key"),
     }
@@ -476,13 +481,14 @@ impl OrderOutboxPort for PgTx {
         let tx = self.tx_mut()?;
         sqlx::query(
             "INSERT INTO order_returns \
-             (id, order_id, line_id, return_ref, refund_minor, idempotency_key) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             (id, order_id, line_id, return_ref, refund_ref, refund_minor, idempotency_key) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(row.id)
         .bind(row.order_id)
         .bind(row.line_id)
         .bind(&row.return_ref)
+        .bind(&row.refund_ref)
         .bind(row.refund_minor)
         .bind(&row.idempotency_key)
         .execute(&mut **tx)

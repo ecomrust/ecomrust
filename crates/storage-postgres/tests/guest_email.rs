@@ -51,6 +51,8 @@ fn sample_order(vendor_id: Uuid, guest_email: Option<String>) -> OrderRow {
         guest_email,
         ship_to_state_code: None,
         tax_provider: None,
+        payment_provider: None,
+        provider_order_id: None,
     }
 }
 

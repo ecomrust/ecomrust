@@ -82,7 +82,10 @@ pub(crate) async fn plugin_payment_ref(
         .await
         .map_err(|err| error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()))?;
     let _ = tx.commit().await;
-    let Some(plugin) = plugins.into_iter().find(|plugin| plugin.kind == "payment") else {
+    let Some(plugin) = plugins
+        .into_iter()
+        .find(|plugin| plugin.kind == "payment" && plugin.id != "razorpay")
+    else {
         return Ok(None);
     };
     if !plugin
@@ -251,4 +254,128 @@ fn processor_origin(raw: &str) -> Result<String, Response> {
         Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
         None => format!("{}://{host}", parsed.scheme()),
     })
+}
+
+/// Checks that the `razorpay` payment plugin is installed with `http_outbound` consent.
+pub(crate) async fn ensure_razorpay_plugin_installed(state: &AppState) -> Result<(), Response> {
+    let mut tx = state
+        .store()
+        .begin()
+        .await
+        .map_err(|err| error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()))?;
+    let plugins = tx
+        .list_installed_plugins()
+        .await
+        .map_err(|err| error_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()))?;
+    let _ = tx.commit().await;
+    let Some(plugin) = plugins
+        .into_iter()
+        .find(|p| p.kind == "payment" && p.id == "razorpay")
+    else {
+        return Err(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "razorpay payment plugin is not installed",
+        ));
+    };
+    if !plugin
+        .granted_capabilities
+        .iter()
+        .any(|c| c == "http_outbound")
+    {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "razorpay payment plugin requires http_outbound capability",
+        ));
+    }
+    Ok(())
+}
+
+/// Outcome of attempting to finalize an order as paid inside one Postgres transaction.
+pub(crate) enum FinalizePaidOutcome {
+    /// Order transitioned to `paid` and reservations were committed.
+    Paid(OrderRow),
+    /// Order was already `paid` or `fulfilled` with the same payment reference.
+    AlreadyPaid(OrderRow),
+    /// Order was not found.
+    NotFound,
+    /// Order was in a state that cannot transition to `paid` (for example `cancelled`).
+    InvalidState(String),
+}
+
+/// Transitions a `pending` or `authorized` order to `paid`, commits every line's
+/// stock reservation, and appends the `order.paid` outbox + audit records atomically.
+///
+/// Shared by both the shopper confirm route and the inbound Razorpay webhook so
+/// concurrent confirm + webhook races are completely idempotent.
+pub(crate) async fn finalize_paid_order(
+    tx: &mut storage_postgres::PgTx,
+    order_id: uuid::Uuid,
+    payment_id: &str,
+    actor: &str,
+) -> Result<FinalizePaidOutcome, storage_contract::PersistError> {
+    use serde_json::json;
+    use storage_contract::{
+        AuditEvent, CatalogInventoryPort, OrderOutboxPort, OrderTransition, OutboxEventRow,
+    };
+
+    let Some(current) = tx.lock_order(order_id).await? else {
+        return Ok(FinalizePaidOutcome::NotFound);
+    };
+    if matches!(current.state.as_str(), "paid" | "fulfilled")
+        && current.payment_ref.as_deref() == Some(payment_id)
+    {
+        return Ok(FinalizePaidOutcome::AlreadyPaid(current));
+    }
+    if !matches!(current.state.as_str(), "pending" | "authorized") {
+        return Ok(FinalizePaidOutcome::InvalidState(current.state));
+    }
+
+    let expected_state = current.state.as_str();
+    let Some(updated) = tx
+        .transition_order_state(OrderTransition {
+            id: order_id,
+            expected_state,
+            next_state: "paid",
+            payment_ref: Some(payment_id),
+            fulfillment_ref: None,
+            authorize_idempotency_key: None,
+            pay_idempotency_key: Some(payment_id),
+            fulfill_idempotency_key: None,
+        })
+        .await?
+    else {
+        return Ok(FinalizePaidOutcome::InvalidState(current.state));
+    };
+
+    let lines = tx.list_order_lines(updated.id).await?;
+    for reservation_id in lines.iter().filter_map(|line| line.reservation_id) {
+        tx.commit_reservation(reservation_id).await?;
+    }
+
+    let event = OutboxEventRow {
+        id: uuid::Uuid::now_v7(),
+        topic: "order.paid".to_owned(),
+        payload: json!({
+            "order_id": updated.id,
+            "payment_ref": updated.payment_ref,
+        }),
+        published: false,
+    };
+    tx.append_outbox_event(&event).await?;
+
+    let subject_str = updated.id.to_string();
+    let audit_bytes = serde_json::to_vec(&json!({
+        "payment_provider": "razorpay",
+        "payment_ref": updated.payment_ref,
+    }))
+    .unwrap_or_default();
+    let audit = AuditEvent {
+        actor,
+        action: "order.paid",
+        subject: Some(&subject_str),
+        payload: Some(&audit_bytes),
+    };
+    tx.insert_audit(&audit).await?;
+
+    Ok(FinalizePaidOutcome::Paid(updated))
 }

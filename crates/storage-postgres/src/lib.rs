@@ -10,6 +10,7 @@ mod catalog;
 mod error_map;
 mod identity;
 mod orders;
+mod payments;
 mod plugins;
 mod pool;
 mod promotions;

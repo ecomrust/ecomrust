@@ -59,6 +59,15 @@ cargo build -p gst-india --target wasm32-unknown-unknown --release
 
 It ships no built-in tax rates; operators supply `hsn_rates` (basis points) and `union_territories_without_legislature` (two-digit state codes) through `/v1/plugins/ecomrust.tax.india-gst/config`. Warehouses carry an optional `state_code`, products carry an optional `tax_code` (HSN/SAC), and checkout/order requests accept an optional `ship_to_state_code`.
 
+### Razorpay test-mode payment plugin
+
+The optional thin payment plugin in `plugins/razorpay` registers `id = "razorpay"` (`kind = "payment"`, `http_outbound` consent) while the kernel host performs outbound HTTP calls and constant-time HMAC-SHA256 signature verification using environment secrets (`RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`; `rzp_test_` only, `rzp_live_` is refused at boot). Endpoints:
+
+- `POST /v1/store/orders/{id}/payment/razorpay` — idempotently creates a Razorpay order for the exact `total_minor` paise (`INR` only, `>= 100` paise).
+- `POST /v1/store/orders/{id}/payment/razorpay/confirm` — verifies checkout signature and captured payment amount/currency, then marks the order `paid` once.
+- `POST /v1/webhooks/razorpay` — verifies raw-body `X-Razorpay-Signature` and deduplicates by `X-Razorpay-Event-Id`.
+- `POST /v1/orders/{id}/returns` — stages `payment_refund_intents` before calling Razorpay refunds with an explicit integer `amount`, releasing the cap claim on failure.
+
 ## Self-hosting with Docker Compose
 
 Copy `.env.example` to `.env` and set `POSTGRES_PASSWORD` (never commit `.env`):
