@@ -28,12 +28,13 @@ mod orders;
 mod payment;
 mod plugins;
 mod promotions;
+mod razorpay;
 mod session;
 mod store;
 mod tax;
 mod webhooks;
 
-pub use config::{Config, ConfigError};
+pub use config::{Config, ConfigError, RazorpayConfig};
 pub use health::{AppState, HealthStatus, health};
 pub use notify::{DispatchReport, dispatch_outbox, run_outbox_worker};
 
@@ -104,6 +105,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/store/orders/{id}",
             get(checkout::get_guest_order_route),
+        )
+        .route(
+            "/v1/store/orders/{id}/payment/razorpay",
+            post(razorpay::create_razorpay_order_route),
+        )
+        .route(
+            "/v1/store/orders/{id}/payment/razorpay/confirm",
+            post(razorpay::confirm_razorpay_payment_route),
         )
         .route(
             "/v1/products",
