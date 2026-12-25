@@ -35,6 +35,7 @@ hmac.workspace = true
 reqwest.workspace = true
 getrandom.workspace = true
 sha2.workspace = true
+secrecy.workspace = true
 
 [dev-dependencies]
 storage-contract.workspace = true

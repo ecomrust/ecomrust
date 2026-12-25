@@ -242,7 +242,8 @@ pub async fn build_app(config: &Config) -> Result<Router, anyhow::Error> {
         AppState::new(store)
             .with_secure_session_cookie(config.session_cookie_secure())
             .with_bootstrap_token(config.bootstrap_token().map(str::to_owned))
-            .with_media_dir(config.media_dir().map(std::path::Path::to_path_buf)),
+            .with_media_dir(config.media_dir().map(std::path::Path::to_path_buf))
+            .with_razorpay(config.razorpay().cloned()),
     ))
 }
 

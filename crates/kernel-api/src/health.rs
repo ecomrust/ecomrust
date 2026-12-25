@@ -11,6 +11,8 @@ use storage_postgres::PgStore;
 use storage_postgres::sqlx;
 use tracing::warn;
 
+use crate::config::RazorpayConfig;
+
 /// Public health JSON: only `status` and `version` (D-04, D-11).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct HealthStatus {
@@ -27,6 +29,7 @@ pub struct AppState {
     session_cookie_secure: bool,
     bootstrap_token: Option<String>,
     media_dir: Option<std::path::PathBuf>,
+    razorpay: Option<RazorpayConfig>,
 }
 
 impl AppState {
@@ -43,7 +46,21 @@ impl AppState {
             session_cookie_secure: false,
             bootstrap_token: None,
             media_dir: None,
+            razorpay: None,
         }
+    }
+
+    /// Installs optional Razorpay test-mode configuration.
+    #[must_use]
+    pub fn with_razorpay(mut self, razorpay: Option<RazorpayConfig>) -> Self {
+        self.razorpay = razorpay;
+        self
+    }
+
+    /// Optional Razorpay test-mode configuration.
+    #[must_use]
+    pub fn razorpay(&self) -> Option<&RazorpayConfig> {
+        self.razorpay.as_ref()
     }
 
     /// Sets the directory that holds product media bytes.
