@@ -10,6 +10,7 @@ members = [
     "crates/plugin-host",
     "crates/ecomrust-cli",
     "plugins/gst-india",
+    "plugins/razorpay",
 ]
 default-members = [
     "crates/kernel",
