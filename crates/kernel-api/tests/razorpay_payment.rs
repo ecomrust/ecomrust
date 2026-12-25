@@ -322,12 +322,59 @@ async fn razorpay_order_create_and_confirm_end_to_end() {
     let create_uri = format!("/v1/store/orders/{order_id}/payment/razorpay");
     let confirm_uri = format!("/v1/store/orders/{order_id}/payment/razorpay/confirm");
 
-    // 1. Before installing the razorpay plugin, route fails closed with 503.
+    // 1. Before installing the razorpay plugin, payment-methods reports disabled and create fails closed with 503.
+    let pm_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/store/payment-methods")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pm_resp.status(), StatusCode::OK);
+    let pm_bytes = axum::body::to_bytes(pm_resp.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let pm_json: Value = serde_json::from_slice(&pm_bytes).unwrap();
+    assert_eq!(
+        pm_json,
+        json!({ "razorpay": { "enabled": false, "mode": null } })
+    );
+
     let (st, _) = post_guest(&app, &create_uri, "shopper@example.test", None).await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
 
     // 2. Install razorpay plugin with http_outbound consent.
     install_razorpay_plugin(&store).await;
+
+    // 2b. payment-methods now reports Razorpay test mode active without leaking any keys/secrets.
+    let pm_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/store/payment-methods")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pm_resp.status(), StatusCode::OK);
+    let pm_bytes = axum::body::to_bytes(pm_resp.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let pm_raw = String::from_utf8(pm_bytes.to_vec()).unwrap();
+    assert!(!pm_raw.contains(TEST_KEY_ID));
+    assert!(!pm_raw.contains(TEST_KEY_SECRET));
+    assert!(!pm_raw.contains(TEST_WEBHOOK_SECRET));
+    let pm_json: Value = serde_json::from_str(&pm_raw).unwrap();
+    assert_eq!(
+        pm_json,
+        json!({ "razorpay": { "enabled": true, "mode": "test" } })
+    );
 
     // 3. Create Razorpay order -> 200 OK, exact paise amount, calls fake once.
     let (st, body) = post_guest(&app, &create_uri, "shopper@example.test", None).await;
@@ -405,6 +452,27 @@ async fn razorpay_order_create_and_confirm_end_to_end() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body_repeat["state"], "paid");
     assert_eq!(body_repeat["payment_ref"], "pay_fake_0001");
+
+    // 8. ShopperOrderView exposes payment_provider & provider_order_id.
+    let shopper_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/store/orders/{order_id}"))
+                .header("x-ecom-guest-email", "shopper@example.test")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shopper_resp.status(), StatusCode::OK);
+    let shopper_bytes = axum::body::to_bytes(shopper_resp.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let shopper_json: Value = serde_json::from_slice(&shopper_bytes).unwrap();
+    assert_eq!(shopper_json["payment_provider"], "razorpay");
+    assert_eq!(shopper_json["provider_order_id"], "order_fake_0001");
 }
 
 fn sign_webhook(raw_body: &[u8]) -> String {
@@ -681,6 +749,35 @@ async fn razorpay_capped_refund_and_failure_releases_cap() {
     let ok_resp = app.clone().oneshot(ok_req).await.unwrap();
     assert_eq!(ok_resp.status(), StatusCode::OK);
     assert_eq!(*fake_state.last_refund_amount.lock().unwrap(), Some(50000));
+    let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let ok_json: Value = serde_json::from_slice(&ok_bytes).unwrap();
+    assert_eq!(ok_json["payment_provider"], "razorpay");
+    assert_eq!(ok_json["provider_order_id"], "order_fake_0001");
+    assert_eq!(ok_json["returns"][0]["refund_ref"], "rfnd_fake_0002");
+
+    // 3. Staff GET /v1/orders/{id} also exposes payment_provider, provider_order_id, and returns[].refund_ref.
+    let staff_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/orders/{order_id}"))
+                .header("cookie", &cookie)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(staff_get.status(), StatusCode::OK);
+    let staff_bytes = axum::body::to_bytes(staff_get.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let staff_json: Value = serde_json::from_slice(&staff_bytes).unwrap();
+    assert_eq!(staff_json["payment_provider"], "razorpay");
+    assert_eq!(staff_json["provider_order_id"], "order_fake_0001");
+    assert_eq!(staff_json["returns"][0]["refund_ref"], "rfnd_fake_0002");
 
     {
         let mut tx = store.begin().await.unwrap();

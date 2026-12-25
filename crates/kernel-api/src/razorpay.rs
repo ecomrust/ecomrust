@@ -170,6 +170,38 @@ pub(crate) async fn execute_razorpay_refund(
     Ok(parsed.id)
 }
 
+/// Response for `GET /v1/store/payment-methods` (public, zero secrets).
+#[derive(Debug, Serialize)]
+pub(crate) struct PaymentMethodsResponse {
+    pub razorpay: RazorpayMethodStatus,
+}
+
+/// Public Razorpay availability metadata (never includes keys or secrets).
+#[derive(Debug, Serialize)]
+pub(crate) struct RazorpayMethodStatus {
+    pub enabled: bool,
+    pub mode: Option<&'static str>,
+}
+
+/// `GET /v1/store/payment-methods`
+///
+/// Reports whether Razorpay test mode is active (plugin installed with `http_outbound`
+/// consent AND test-mode env config present). Never exposes keys or secrets.
+pub(crate) async fn get_payment_methods_route(State(state): State<AppState>) -> Response {
+    let enabled =
+        state.razorpay().is_some() && ensure_razorpay_plugin_installed(&state).await.is_ok();
+    (
+        StatusCode::OK,
+        Json(PaymentMethodsResponse {
+            razorpay: RazorpayMethodStatus {
+                enabled,
+                mode: if enabled { Some("test") } else { None },
+            },
+        }),
+    )
+        .into_response()
+}
+
 /// Response returned by `POST /v1/store/orders/{id}/payment/razorpay`.
 #[derive(Debug, Serialize)]
 pub(crate) struct CreateRazorpayOrderResponse {

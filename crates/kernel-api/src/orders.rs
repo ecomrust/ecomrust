@@ -178,6 +178,10 @@ pub struct OrderResponse {
     pub ship_to_state_code: Option<String>,
     /// Tax provider identifier (`null` when manual fallback was used).
     pub tax_provider: Option<String>,
+    /// Payment provider identifier (`"razorpay"` or `null` for manual).
+    pub payment_provider: Option<String>,
+    /// Provider-side order identifier (for example Razorpay `order_*`).
+    pub provider_order_id: Option<String>,
 }
 
 /// Return JSON DTO.
@@ -189,6 +193,8 @@ pub struct OrderReturnResponse {
     pub line_id: Uuid,
     /// Optional return reference.
     pub return_ref: Option<String>,
+    /// Optional payment-provider refund reference (for example Razorpay `rfnd_*`).
+    pub refund_ref: Option<String>,
     /// Refund recorded with this return, in minor currency units.
     pub refund_minor: i64,
 }
@@ -199,6 +205,7 @@ impl From<OrderReturnRow> for OrderReturnResponse {
             id: row.id,
             line_id: row.line_id,
             return_ref: row.return_ref,
+            refund_ref: row.refund_ref,
             refund_minor: row.refund_minor,
         }
     }
@@ -313,6 +320,8 @@ impl From<OrderRow> for OrderResponse {
             guest_email: r.guest_email,
             ship_to_state_code: r.ship_to_state_code,
             tax_provider: r.tax_provider,
+            payment_provider: r.payment_provider,
+            provider_order_id: r.provider_order_id,
         }
     }
 }
