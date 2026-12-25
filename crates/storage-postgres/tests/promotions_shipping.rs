@@ -58,6 +58,8 @@ fn draft_order(vendor_id: Uuid) -> OrderRow {
         guest_email: None,
         ship_to_state_code: None,
         tax_provider: None,
+        payment_provider: None,
+        provider_order_id: None,
     }
 }
 

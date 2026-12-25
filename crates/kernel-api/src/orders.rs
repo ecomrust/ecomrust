@@ -594,6 +594,8 @@ pub async fn create_order_route(
         guest_email: None,
         ship_to_state_code,
         tax_provider: tax_outcome.tax_provider,
+        payment_provider: None,
+        provider_order_id: None,
     };
 
     let created = match tx.create_order(&order_row).await {
@@ -1743,6 +1745,7 @@ pub async fn return_line_route(
         order_id: current.id,
         line_id,
         return_ref: return_ref.clone(),
+        refund_ref: None,
         refund_minor,
         idempotency_key: idempotency_key.to_owned(),
     };

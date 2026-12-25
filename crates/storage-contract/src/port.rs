@@ -741,6 +741,10 @@ pub struct OrderRow {
     pub ship_to_state_code: Option<String>,
     /// Tax provider identifier recorded when a tax plugin computed this order (`None` for manual).
     pub tax_provider: Option<String>,
+    /// Payment provider identifier recorded on first payment interaction (`None` for manual).
+    pub payment_provider: Option<String>,
+    /// Provider-side order identifier (for example Razorpay `order_*`).
+    pub provider_order_id: Option<String>,
 }
 
 /// Persisted return of one order line.
@@ -754,6 +758,8 @@ pub struct OrderReturnRow {
     pub line_id: Uuid,
     /// Optional caller return reference.
     pub return_ref: Option<String>,
+    /// Optional payment-provider refund reference (for example Razorpay `rfnd_*`).
+    pub refund_ref: Option<String>,
     /// Refund recorded with this return, in minor currency units.
     pub refund_minor: i64,
     /// Caller-supplied idempotency key for this return.
@@ -1213,4 +1219,118 @@ pub trait OrderOutboxPort {
         &mut self,
         limit: i64,
     ) -> impl Future<Output = Result<Vec<AuditRecordRow>, PersistError>> + Send;
+}
+
+/// Input for recording a deduplicated inbound payment webhook event.
+#[derive(Debug, Clone, Copy)]
+pub struct NewInboundWebhookEvent<'a> {
+    /// Event record UUID.
+    pub id: Uuid,
+    /// Payment provider identifier (for example `"razorpay"`).
+    pub provider: &'a str,
+    /// Provider-supplied event identifier (for example `X-Razorpay-Event-Id`).
+    pub event_id: &'a str,
+    /// Provider event type (for example `"payment.captured"`).
+    pub event_type: &'a str,
+    /// Hex-encoded SHA-256 digest of the raw request body.
+    pub payload_sha256: &'a str,
+}
+
+/// Input for staging a payment refund intent before calling an external gateway.
+#[derive(Debug, Clone, Copy)]
+pub struct NewPaymentRefundIntent<'a> {
+    /// Intent UUID.
+    pub id: Uuid,
+    /// Owning order UUID.
+    pub order_id: Uuid,
+    /// Returned order line UUID.
+    pub line_id: Uuid,
+    /// Payment provider identifier (for example `"razorpay"`).
+    pub provider: &'a str,
+    /// Caller-supplied idempotency key for this return/refund.
+    pub idempotency_key: &'a str,
+    /// Refund amount in minor currency units (must be positive).
+    pub amount_minor: i64,
+}
+
+/// Persisted staged refund intent row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentRefundIntentRow {
+    /// Intent UUID.
+    pub id: Uuid,
+    /// Owning order UUID.
+    pub order_id: Uuid,
+    /// Returned order line UUID.
+    pub line_id: Uuid,
+    /// Payment provider identifier.
+    pub provider: String,
+    /// Caller-supplied idempotency key.
+    pub idempotency_key: String,
+    /// Refund amount in minor currency units.
+    pub amount_minor: i64,
+    /// Intent lifecycle status (`pending`, `succeeded`, `failed`).
+    pub status: String,
+    /// Provider refund reference recorded once the gateway succeeds.
+    pub refund_ref: Option<String>,
+}
+
+/// Persistence operations for payment provider bindings, inbound webhook dedupe,
+/// and staged refund intents.
+pub trait PaymentPort: Send {
+    /// Binds an order to a payment provider and provider-side order ID if not already bound.
+    ///
+    /// Returns `Ok(true)` if the order was updated, or `Ok(false)` if the order already had
+    /// a `provider_order_id` or did not exist.
+    fn set_order_provider_order(
+        &mut self,
+        order_id: Uuid,
+        provider: &str,
+        provider_order_id: &str,
+    ) -> impl Future<Output = Result<bool, PersistError>> + Send;
+
+    /// Finds an order by its `(payment_provider, provider_order_id)` binding.
+    fn find_order_by_provider_order_id(
+        &mut self,
+        provider: &str,
+        provider_order_id: &str,
+    ) -> impl Future<Output = Result<Option<OrderRow>, PersistError>> + Send;
+
+    /// Records an inbound webhook event atomically with `ON CONFLICT (provider, event_id) DO NOTHING`.
+    ///
+    /// Returns `Ok(true)` if the event is new, or `Ok(false)` if it was already recorded.
+    fn record_inbound_webhook_event(
+        &mut self,
+        event: &NewInboundWebhookEvent<'_>,
+    ) -> impl Future<Output = Result<bool, PersistError>> + Send;
+
+    /// Updates the processing status and linked order/payment IDs on an inbound webhook event.
+    fn update_inbound_webhook_status(
+        &mut self,
+        provider: &str,
+        event_id: &str,
+        status: &str,
+        order_id: Option<Uuid>,
+        provider_payment_id: Option<&str>,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
+
+    /// Returns the sum of `amount_minor` for all `pending` refund intents on an order.
+    fn sum_pending_refund_intents(
+        &mut self,
+        order_id: Uuid,
+    ) -> impl Future<Output = Result<i64, PersistError>> + Send;
+
+    /// Inserts a `pending` refund intent, enforcing uniqueness on `(order_id, idempotency_key)`
+    /// and on active (`pending`/`succeeded`) intents per `line_id`.
+    fn insert_refund_intent(
+        &mut self,
+        intent: &NewPaymentRefundIntent<'_>,
+    ) -> impl Future<Output = Result<PaymentRefundIntentRow, PersistError>> + Send;
+
+    /// Marks a refund intent `succeeded` or `failed` and optionally stores `refund_ref`.
+    fn complete_refund_intent(
+        &mut self,
+        id: Uuid,
+        status: &str,
+        refund_ref: Option<&str>,
+    ) -> impl Future<Output = Result<(), PersistError>> + Send;
 }
