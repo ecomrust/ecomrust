@@ -59,6 +59,25 @@ cargo build -p gst-india --target wasm32-unknown-unknown --release
 
 It ships no built-in tax rates; operators supply `hsn_rates` (basis points) and `union_territories_without_legislature` (two-digit state codes) through `/v1/plugins/ecomrust.tax.india-gst/config`. Warehouses carry an optional `state_code`, products carry an optional `tax_code` (HSN/SAC), and checkout/order requests accept an optional `ship_to_state_code`.
 
+## Self-hosting with Docker Compose
+
+Copy `.env.example` to `.env` and set `POSTGRES_PASSWORD` (never commit `.env`):
+
+```bash
+cp .env.example .env
+docker compose up --build
+```
+
+This runs PostgreSQL 18.7 (`ecomrust_pgdata`), executes `ecomrust migrate` once, starts `kernel-api` on `127.0.0.1:8080` with persistent media storage (`ecomrust_media`), and starts the outbox `worker`. The built `gst_india.wasm` plugin is bundled inside the image at `/usr/local/share/ecomrust/plugins/gst_india.wasm`.
+
+To run the full stack together when the sibling `../admin` and `../storefront` repositories are cloned alongside `ecomrust/`:
+
+```bash
+docker compose --profile fullstack up --build
+```
+
+Admin listens on `http://127.0.0.1:3000` and Storefront on `http://127.0.0.1:3001`, both talking to `http://kernel-api:8080` over the internal Compose network.
+
 ```
 assets/brand/ecomrust-svg-black-logo.svg
 ```

@@ -1,0 +1,7 @@
+target/
+.git/
+.trail/
+.env
+.env.*
+!.env.example
+**/*.log
