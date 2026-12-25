@@ -193,6 +193,8 @@ fn assert_shopper_order_keys(body: &Value) {
         "total_minor",
         "ship_to_state_code",
         "tax_provider",
+        "payment_provider",
+        "provider_order_id",
         "lines",
     ]
     .into_iter()

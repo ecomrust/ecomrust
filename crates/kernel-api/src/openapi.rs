@@ -348,6 +348,11 @@ fn guest_checkout_paths() -> Value {
                 }
             }
         },
+        "/v1/store/payment-methods": {
+            "get": {
+                "summary": "Read public payment method availability (for example whether Razorpay test mode is active). Exposes zero secrets."
+            }
+        },
         "/v1/store/orders/{id}": {
             "get": {
                 "summary": "Read a placed guest order confirmation. This read needs no staff session. Send the shopper email in the x-ecom-guest-email header; a missing or mismatched email, staff order, or unknown id returns 404."

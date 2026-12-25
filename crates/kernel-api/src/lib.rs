@@ -103,6 +103,10 @@ pub fn router(state: AppState) -> Router {
             post(checkout::place_guest_checkout_route),
         )
         .route(
+            "/v1/store/payment-methods",
+            get(razorpay::get_payment_methods_route),
+        )
+        .route(
             "/v1/store/orders/{id}",
             get(checkout::get_guest_order_route),
         )

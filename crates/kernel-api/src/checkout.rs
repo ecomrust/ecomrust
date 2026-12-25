@@ -100,6 +100,8 @@ pub(crate) struct ShopperOrderView {
     total_minor: i64,
     ship_to_state_code: Option<String>,
     tax_provider: Option<String>,
+    payment_provider: Option<String>,
+    provider_order_id: Option<String>,
     lines: Vec<ShopperOrderLineView>,
 }
 
@@ -118,6 +120,8 @@ impl ShopperOrderView {
             total_minor: order.total_minor,
             ship_to_state_code: order.ship_to_state_code,
             tax_provider: order.tax_provider,
+            payment_provider: order.payment_provider,
+            provider_order_id: order.provider_order_id,
             lines: lines.into_iter().map(ShopperOrderLineView::from).collect(),
         }
     }
