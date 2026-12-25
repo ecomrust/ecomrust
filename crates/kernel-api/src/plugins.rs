@@ -157,7 +157,11 @@ pub(crate) async fn install_plugin_route(
             }
         };
 
-    if let Err(resp) = check_tax_abi(inspection.kind.as_str(), &inspection.abi_version) {
+    if let Err(resp) = check_tax_abi(
+        inspection.kind.as_str(),
+        &inspection.abi_version,
+        &body.manifest.entrypoint,
+    ) {
         return resp;
     }
 
@@ -198,6 +202,14 @@ pub(crate) async fn install_plugin_route(
             return (
                 StatusCode::CONFLICT,
                 Json(json!({ "error": format!("plugin '{}' is already installed", row.id) })),
+            )
+                .into_response();
+        }
+        Err(storage_contract::PersistError::Conflict { .. }) => {
+            let _ = tx.rollback().await;
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "a tax plugin is already installed; swap it instead" })),
             )
                 .into_response();
         }
@@ -374,7 +386,11 @@ pub(crate) async fn swap_plugin_route(
             }
         };
 
-    if let Err(resp) = check_tax_abi(inspection.kind.as_str(), &inspection.abi_version) {
+    if let Err(resp) = check_tax_abi(
+        inspection.kind.as_str(),
+        &inspection.abi_version,
+        &body.manifest.entrypoint,
+    ) {
         return resp;
     }
 
@@ -457,6 +473,14 @@ pub(crate) async fn swap_plugin_route(
             return (
                 StatusCode::CONFLICT,
                 Json(json!({ "error": format!("plugin '{}' is already installed", new_row.id) })),
+            )
+                .into_response();
+        }
+        Err(storage_contract::PersistError::Conflict { .. }) => {
+            let _ = tx.rollback().await;
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "a tax plugin is already installed; swap it instead" })),
             )
                 .into_response();
         }
@@ -573,12 +597,25 @@ pub(crate) async fn remove_plugin_route(
     (StatusCode::OK, Json(json!({ "removed": id }))).into_response()
 }
 
-/// Tax plugins compute order tax through the JSON ABI, so they must declare abi v2.
-fn check_tax_abi(kind: &str, abi_version: &str) -> Result<(), Response> {
+/// Tax plugins compute order tax through the JSON ABI, so they must declare abi v2
+/// and export `ecomrust_calculate_tax` as their entrypoint.
+fn check_tax_abi(kind: &str, abi_version: &str, entrypoint: &str) -> Result<(), Response> {
     if kind == "tax" && abi_version != ABI_VERSION_V2 {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "error": "tax plugins must use abi v2" })),
+        )
+            .into_response());
+    }
+    if kind == "tax" && entrypoint != crate::tax::TAX_CALCULATE_EXPORT {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": format!(
+                    "tax plugins must declare entrypoint '{}'",
+                    crate::tax::TAX_CALCULATE_EXPORT
+                )
+            })),
         )
             .into_response());
     }
@@ -666,7 +703,17 @@ pub(crate) async fn put_plugin_config_route(
                 .into_response();
         }
     };
-    if config_bytes.len() > MAX_JSON_INPUT_BYTES {
+    let validator_input = match serde_json::to_vec(&json!({ "config": &body.config })) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("config is not serializable: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    if validator_input.len() > MAX_JSON_INPUT_BYTES {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(json!({ "error": "config exceeds the size limit" })),
@@ -708,9 +755,8 @@ pub(crate) async fn put_plugin_config_route(
 
     // The plugin's validator runs in the sandbox on a blocking thread, never on the async runtime.
     let artifact = row.artifact_bytes.clone();
-    let input = json!({ "config": body.config }).to_string().into_bytes();
     let verdict = tokio::task::spawn_blocking(move || {
-        call_json_v2(&artifact, V2_VALIDATE_CONFIG_EXPORT, &input)
+        call_json_v2(&artifact, V2_VALIDATE_CONFIG_EXPORT, &validator_input)
     })
     .await;
     let output = match verdict {

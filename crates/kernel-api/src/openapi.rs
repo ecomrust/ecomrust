@@ -326,6 +326,7 @@ fn guest_checkout_paths() -> Value {
                                 "properties": {
                                     "email": { "type": "string" },
                                     "idempotency_key": { "type": "string" },
+                                    "ship_to_state_code": { "type": "string" },
                                     "lines": {
                                         "type": "array",
                                         "items": {

@@ -24,8 +24,8 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::catalog::{ORDER_RESERVATION_TTL_SECONDS, authenticate_session, authorize_user};
 use crate::orders::{
-    DEFAULT_TAX_BPS, OrderResponse, adjusted_totals, compute_manual_tax_lines, error_response,
-    validate_non_empty,
+    DEFAULT_TAX_BPS, OrderResponse, compute_manual_tax_lines, error_response,
+    promotion_discount_minor, validate_non_empty,
 };
 
 /// Request payload for `POST /v1/order-drafts`.
@@ -36,6 +36,8 @@ pub struct CreateDraftRequest {
     pub idempotency_key: String,
     /// Optional manual tax rate in basis points (defaults to 1000 = 10%).
     pub tax_bps: Option<i64>,
+    /// Optional destination two-digit state code for tax plugins (e.g. India GST).
+    pub ship_to_state_code: Option<String>,
 }
 
 /// One requested line inside a draft.
@@ -215,23 +217,38 @@ async fn shipping_for_currency(
     }
 }
 
-/// Recomputes discount, tax, and total from the promotion and the shipping kept for this currency.
+/// Recomputes discount, tax (through the single tax seam), and per-line snapshots.
 async fn recomputed_adjustments(
     tx: &mut storage_postgres::PgTx,
     row: &OrderRow,
+    lines: &mut [OrderLineRow],
     subtotal_minor: i64,
     shipping_minor: i64,
-) -> Result<(i64, i64, serde_json::Value, i64), PersistError> {
+) -> Result<(i64, crate::tax::TaxOutcome), Response> {
     let promotion = match row.promotion_id {
-        Some(id) => tx.find_promotion(id).await?,
+        Some(id) => tx.find_promotion(id).await.map_err(internal)?,
         None => None,
     };
-    Ok(adjusted_totals(
+    let discount_minor = promotion_discount_minor(subtotal_minor, promotion.as_ref());
+    let tax_plugin = crate::tax::find_installed_tax_plugin(tx)
+        .await
+        .map_err(internal)?;
+    let tax_input_lines = crate::tax::load_order_tax_input_lines(tx, lines)
+        .await
+        .map_err(internal)?;
+    let outcome = crate::tax::compute_tax(
         subtotal_minor,
         i64::from(row.tax_bps),
-        promotion.as_ref(),
+        discount_minor,
         shipping_minor,
-    ))
+        row.ship_to_state_code.as_deref(),
+        &tax_input_lines,
+        tax_plugin.as_ref(),
+    )
+    .await
+    .map_err(crate::tax::TaxSeamError::into_response)?;
+    crate::tax::apply_line_snapshots(lines, &outcome.line_snapshots);
+    Ok((discount_minor, outcome))
 }
 
 /// Returns the draft already stored under `key` (200), used when a concurrent create won the key.
@@ -384,7 +401,12 @@ pub async fn create_draft_route(
         shipping_quote_id: None,
         refunded_minor: 0,
         guest_email: None,
-        ship_to_state_code: None,
+        ship_to_state_code: req
+            .ship_to_state_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         tax_provider: None,
     };
     let created = match tx.create_order(&row).await {
@@ -537,7 +559,7 @@ pub async fn replace_draft_route(
         }
     };
 
-    let lines: Vec<OrderLineRow> = priced
+    let mut lines: Vec<OrderLineRow> = priced
         .iter()
         .map(|p| OrderLineRow {
             id: Uuid::now_v7(),
@@ -563,10 +585,6 @@ pub async fn replace_draft_route(
             tax_provider: None,
         })
         .collect();
-    if let Err(e) = tx.replace_order_lines(row.id, &lines).await {
-        let _ = tx.rollback().await;
-        return internal(e);
-    }
 
     let (currency, subtotal_minor, _, _, _) = totals(&priced, i64::from(row.tax_bps));
     let (shipping_minor, shipping_quote_id) =
@@ -577,23 +595,29 @@ pub async fn replace_draft_route(
                 return internal(e);
             }
         };
-    let (discount_minor, tax_minor, tax_lines, total_minor) =
-        match recomputed_adjustments(&mut tx, &row, subtotal_minor, shipping_minor).await {
+    let (discount_minor, tax_outcome) =
+        match recomputed_adjustments(&mut tx, &row, &mut lines, subtotal_minor, shipping_minor)
+            .await
+        {
             Ok(values) => values,
-            Err(e) => {
+            Err(resp) => {
                 let _ = tx.rollback().await;
-                return internal(e);
+                return resp;
             }
         };
+    if let Err(e) = tx.replace_order_lines(row.id, &lines).await {
+        let _ = tx.rollback().await;
+        return internal(e);
+    }
     let update = DraftOrderUpdate {
         id: row.id,
         expected_state: "draft",
         next_state: "draft",
         currency: &currency,
         subtotal_minor,
-        tax_minor,
-        tax_lines,
-        total_minor,
+        tax_minor: tax_outcome.tax_minor,
+        tax_lines: tax_outcome.tax_lines,
+        total_minor: tax_outcome.total_minor,
         warehouse_id: None,
         product_id: None,
         quantity: None,
@@ -603,6 +627,7 @@ pub async fn replace_draft_route(
         discount_minor,
         shipping_minor,
         shipping_quote_id,
+        tax_provider: tax_outcome.tax_provider.as_deref(),
     };
     let updated = match tx.update_draft_order(&update).await {
         Ok(Some(o)) => o,
@@ -759,11 +784,6 @@ pub async fn place_draft_route(
             tax_provider: None,
         });
     }
-    if let Err(e) = tx.replace_order_lines(row.id, &placed_lines).await {
-        let _ = tx.rollback().await;
-        return internal(e);
-    }
-
     let (currency, subtotal_minor, _, _, _) = totals(&priced, i64::from(row.tax_bps));
     let (shipping_minor, shipping_quote_id) =
         match shipping_for_currency(&mut tx, &row, &currency).await {
@@ -773,14 +793,25 @@ pub async fn place_draft_route(
                 return internal(e);
             }
         };
-    let (discount_minor, tax_minor, tax_lines, total_minor) =
-        match recomputed_adjustments(&mut tx, &row, subtotal_minor, shipping_minor).await {
-            Ok(values) => values,
-            Err(e) => {
-                let _ = tx.rollback().await;
-                return internal(e);
-            }
-        };
+    let (discount_minor, tax_outcome) = match recomputed_adjustments(
+        &mut tx,
+        &row,
+        &mut placed_lines,
+        subtotal_minor,
+        shipping_minor,
+    )
+    .await
+    {
+        Ok(values) => values,
+        Err(resp) => {
+            let _ = tx.rollback().await;
+            return resp;
+        }
+    };
+    if let Err(e) = tx.replace_order_lines(row.id, &placed_lines).await {
+        let _ = tx.rollback().await;
+        return internal(e);
+    }
     // The legacy one-line projection is set only when the order has exactly one line.
     let single = match placed_lines.as_slice() {
         [only] => Some(only),
@@ -792,9 +823,9 @@ pub async fn place_draft_route(
         next_state: "pending",
         currency: &currency,
         subtotal_minor,
-        tax_minor,
-        tax_lines,
-        total_minor,
+        tax_minor: tax_outcome.tax_minor,
+        tax_lines: tax_outcome.tax_lines,
+        total_minor: tax_outcome.total_minor,
         warehouse_id: single.map(|l| l.warehouse_id),
         product_id: single.map(|l| l.product_id),
         quantity: single.map(|l| l.quantity),
@@ -804,6 +835,7 @@ pub async fn place_draft_route(
         discount_minor,
         shipping_minor,
         shipping_quote_id,
+        tax_provider: tax_outcome.tax_provider.as_deref(),
     };
     let updated = match tx.update_draft_order(&update).await {
         Ok(Some(o)) => o,

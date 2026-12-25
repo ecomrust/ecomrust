@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use wasmtime::{
     Config, Engine, ExternType, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
+    ValType,
 };
 
 use crate::{Capability, PluginError};
@@ -156,10 +157,15 @@ pub(crate) fn validate_module_for_sandbox(
     Ok(())
 }
 
-/// Validates a v2 module: no host imports at all, and the required exports are present.
-pub(crate) fn validate_module_v2(wasm_bytes: &[u8], entrypoint: &str) -> Result<(), PluginError> {
-    let engine = sandbox_engine()?;
-    let module = Module::new(&engine, wasm_bytes)
+/// Compiles and validates a v2 module once: no host imports, exported `memory`,
+/// `alloc(i32) -> i32`, and `(i32, i32) -> i64` functions for `entrypoint` and
+/// `ecomrust_validate_config`.
+fn compile_and_validate_v2(
+    engine: &Engine,
+    wasm_bytes: &[u8],
+    entrypoint: &str,
+) -> Result<Module, PluginError> {
+    let module = Module::new(engine, wasm_bytes)
         .map_err(|err| PluginError::InvalidArtifact(format!("wasm compilation failed: {err}")))?;
 
     if let Some(import) = module.imports().next() {
@@ -170,11 +176,6 @@ pub(crate) fn validate_module_v2(wasm_bytes: &[u8], entrypoint: &str) -> Result<
         )));
     }
 
-    let has_func = |name: &str| {
-        module
-            .exports()
-            .any(|exp| exp.name() == name && matches!(exp.ty(), ExternType::Func(_)))
-    };
     let has_memory = module
         .exports()
         .any(|exp| exp.name() == V2_MEMORY_EXPORT && matches!(exp.ty(), ExternType::Memory(_)));
@@ -183,14 +184,49 @@ pub(crate) fn validate_module_v2(wasm_bytes: &[u8], entrypoint: &str) -> Result<
             "abi v2 plugin must export memory '{V2_MEMORY_EXPORT}'"
         )));
     }
-    for name in [V2_ALLOC_EXPORT, entrypoint, V2_VALIDATE_CONFIG_EXPORT] {
-        if !has_func(name) {
+
+    let val_type_eq = |a: &ValType, b: &ValType| {
+        matches!(
+            (a, b),
+            (ValType::I32, ValType::I32) | (ValType::I64, ValType::I64)
+        )
+    };
+    let slice_eq = |got: &[ValType], expected: &[ValType]| {
+        got.len() == expected.len() && got.iter().zip(expected).all(|(a, b)| val_type_eq(a, b))
+    };
+
+    let check_sig = |name: &str, expected_params: &[ValType], expected_results: &[ValType]| {
+        let Some(exp) = module.exports().find(|e| e.name() == name) else {
             return Err(PluginError::InvalidArtifact(format!(
                 "abi v2 plugin must export function '{name}'"
             )));
+        };
+        let ExternType::Func(func_ty) = exp.ty() else {
+            return Err(PluginError::InvalidArtifact(format!(
+                "abi v2 export '{name}' must be a function"
+            )));
+        };
+        let params: Vec<ValType> = func_ty.params().collect();
+        let results: Vec<ValType> = func_ty.results().collect();
+        if !slice_eq(&params, expected_params) || !slice_eq(&results, expected_results) {
+            return Err(PluginError::InvalidArtifact(format!(
+                "abi v2 export '{name}' has invalid signature"
+            )));
         }
+        Ok(())
+    };
+
+    check_sig(V2_ALLOC_EXPORT, &[ValType::I32], &[ValType::I32])?;
+    for name in [entrypoint, V2_VALIDATE_CONFIG_EXPORT] {
+        check_sig(name, &[ValType::I32, ValType::I32], &[ValType::I64])?;
     }
-    Ok(())
+    Ok(module)
+}
+
+/// Validates a v2 module: no host imports at all, and the required exports with exact signatures.
+pub(crate) fn validate_module_v2(wasm_bytes: &[u8], entrypoint: &str) -> Result<(), PluginError> {
+    let engine = sandbox_engine()?;
+    compile_and_validate_v2(&engine, wasm_bytes, entrypoint).map(|_| ())
 }
 
 /// Instantiates a v2 module and calls `export` with the JSON `input`, returning the JSON output bytes.
@@ -202,11 +238,9 @@ pub(crate) fn call_json_export_v2(
     if input.len() > MAX_JSON_INPUT_BYTES {
         return Err(PluginError::InputTooLarge);
     }
-    validate_module_v2(wasm_bytes, export)?;
 
     let engine = sandbox_engine()?;
-    let module = Module::new(&engine, wasm_bytes)
-        .map_err(|err| PluginError::InvalidArtifact(format!("wasm compilation failed: {err}")))?;
+    let module = compile_and_validate_v2(&engine, wasm_bytes, export)?;
     let limits = ExecutionLimits::default();
     let store_limits = StoreLimitsBuilder::new()
         .memory_size(limits.max_memory_bytes)
@@ -228,9 +262,14 @@ pub(crate) fn call_json_export_v2(
     store.set_epoch_deadline(EPOCH_DEADLINE_TICKS);
 
     let linker: Linker<StoreState> = Linker::new(&engine);
-    let instance = linker
-        .instantiate(&mut store, &module)
-        .map_err(map_call_error)?;
+    let instance = linker.instantiate(&mut store, &module).map_err(|err| {
+        let msg = err.to_string();
+        if msg.contains("memory") || msg.contains("minimum") || msg.contains("limit") {
+            PluginError::MemoryLimitExceeded(msg)
+        } else {
+            map_call_error(err)
+        }
+    })?;
     let memory = instance
         .get_memory(&mut store, V2_MEMORY_EXPORT)
         .ok_or_else(|| PluginError::InvalidArtifact("missing memory export".to_string()))?;
@@ -245,11 +284,18 @@ pub(crate) fn call_json_export_v2(
 
     let input_len = i32::try_from(input.len()).map_err(|_| PluginError::InputTooLarge)?;
     let input_ptr = alloc.call(&mut store, input_len).map_err(map_call_error)?;
+    if !input.is_empty() && input_ptr <= 0 {
+        return Err(PluginError::ExecutionFailed(
+            "plugin allocator returned null or negative pointer".to_string(),
+        ));
+    }
     let input_offset = usize::try_from(input_ptr)
         .map_err(|_| PluginError::ExecutionFailed("negative allocation".to_string()))?;
-    memory
-        .write(&mut store, input_offset, input)
-        .map_err(|err| PluginError::ExecutionFailed(format!("input write failed: {err}")))?;
+    if !input.is_empty() {
+        memory
+            .write(&mut store, input_offset, input)
+            .map_err(|err| PluginError::ExecutionFailed(format!("input write failed: {err}")))?;
+    }
 
     let packed = func
         .call(&mut store, (input_ptr, input_len))
